@@ -1,0 +1,337 @@
+package com.example.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ContentCut
+import androidx.compose.material.icons.filled.LocalFireDepartment
+import androidx.compose.material.icons.filled.SoupKitchen
+import androidx.compose.material.icons.filled.Whatshot
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import com.example.model.CookMethod
+import com.example.model.IngredientSpec
+import com.example.model.IngredientType
+import com.example.model.ItemPrepState
+import com.example.ui.theme.BistroAwningCream
+import com.example.ui.theme.BistroAwningRed
+import com.example.ui.theme.CocoaOutline
+import com.example.ui.theme.EspressoInk
+import com.example.ui.theme.WarmCardLight
+import com.example.ui.theme.WarmCreamBg
+
+@Composable
+fun OvercookedBackdrop(
+    modifier: Modifier = Modifier,
+    showAwning: Boolean = true,
+    content: @Composable BoxScope.() -> Unit
+) {
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(Color(0xFFFFF6E8), Color(0xFFF6E2C8))
+                )
+            )
+            .drawBehind {
+                val tile = 34.dp.toPx()
+                val cols = (size.width / tile).toInt() + 1
+                val rows = (size.height / tile).toInt() + 1
+                val alt = Color(0x0D8C4E32)
+                for (r in 0..rows) {
+                    for (c in 0..cols) {
+                        if ((r + c) % 2 == 0) {
+                            drawRect(
+                                color = alt,
+                                topLeft = Offset(c * tile, r * tile),
+                                size = Size(tile, tile)
+                            )
+                        }
+                    }
+                }
+                if (showAwning) {
+                    val stripeW = 28.dp.toPx()
+                    val awningH = 10.dp.toPx()
+                    val sCount = (size.width / stripeW).toInt() + 1
+                    for (i in 0..sCount) {
+                        drawRect(
+                            color = if (i % 2 == 0) BistroAwningRed else BistroAwningCream,
+                            topLeft = Offset(i * stripeW, 0f),
+                            size = Size(stripeW, awningH)
+                        )
+                    }
+                    drawLine(
+                        color = CocoaOutline,
+                        start = Offset(0f, awningH),
+                        end = Offset(size.width, awningH),
+                        strokeWidth = 2.dp.toPx()
+                    )
+                }
+            },
+        content = content
+    )
+}
+
+@Composable
+fun OvercookedPanel(
+    modifier: Modifier = Modifier,
+    backgroundColor: Color = WarmCardLight,
+    cornerRadius: Dp = 18.dp,
+    borderWidth: Dp = 2.dp,
+    content: @Composable () -> Unit
+) {
+    Surface(
+        modifier = modifier,
+        color = backgroundColor,
+        shape = RoundedCornerShape(cornerRadius),
+        border = BorderStroke(borderWidth, CocoaOutline),
+        shadowElevation = 4.dp,
+        content = content
+    )
+}
+
+@Composable
+fun OvercookedTactileButton(
+    text: String,
+    color: Color,
+    modifier: Modifier = Modifier,
+    textColor: Color = Color.White,
+    enabled: Boolean = true,
+    height: Dp = 48.dp,
+    tag: String? = null,
+    leadingContent: (@Composable () -> Unit)? = null,
+    onClick: () -> Unit
+) {
+    val lipColor = Color(
+        red = (color.red * 0.68f).coerceIn(0f, 1f),
+        green = (color.green * 0.68f).coerceIn(0f, 1f),
+        blue = (color.blue * 0.68f).coerceIn(0f, 1f),
+        alpha = if (enabled) 1f else 0.45f
+    )
+    val faceColor = if (enabled) color else color.copy(alpha = 0.50f)
+    val mod = if (tag != null) modifier.testTag(tag) else modifier
+
+    Box(
+        modifier = mod
+            .height(height)
+            .defaultMinSize(minWidth = 76.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(lipColor)
+            .border(2.dp, CocoaOutline, RoundedCornerShape(14.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .drawBehind {
+                val lipPx = 4.dp.toPx()
+                drawRoundRect(
+                    color = faceColor,
+                    topLeft = Offset.Zero,
+                    size = Size(size.width, (size.height - lipPx).coerceAtLeast(0f)),
+                    cornerRadius = CornerRadius(12.dp.toPx(), 12.dp.toPx())
+                )
+            }
+            .padding(bottom = 4.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+            modifier = Modifier.padding(horizontal = 14.dp)
+        ) {
+            if (leadingContent != null) {
+                leadingContent()
+                Spacer(modifier = Modifier.width(8.dp))
+            }
+            Text(
+                text = text,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.ExtraBold,
+                color = textColor,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+fun IngredientIconBadge(
+    spec: IngredientSpec,
+    modifier: Modifier = Modifier,
+    sizeDp: Dp = 26.dp
+) {
+    val base = Color(spec.type.r, spec.type.g, spec.type.b, 1f)
+    Box(
+        modifier = modifier
+            .size(sizeDp)
+            .clip(RoundedCornerShape(7.dp))
+            .background(WarmCreamBg)
+            .border(1.2.dp, CocoaOutline.copy(alpha = 0.7f), RoundedCornerShape(7.dp)),
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize().padding(3.dp)) {
+            val w = size.width
+            val h = size.height
+            val cx = w * 0.5f
+            val cy = h * 0.52f
+            when (spec.type) {
+                IngredientType.TOMATO -> {
+                    drawCircle(base, radius = w * 0.40f, center = Offset(cx, cy))
+                    drawCircle(Color(0xFF28965A), radius = w * 0.14f, center = Offset(cx, cy - h * 0.28f))
+                }
+                IngredientType.LETTUCE -> {
+                    drawCircle(Color(0xFF1F7A48), radius = w * 0.40f, center = Offset(cx, cy))
+                    drawCircle(base, radius = w * 0.30f, center = Offset(cx - w * 0.08f, cy - h * 0.06f))
+                }
+                IngredientType.ONION -> {
+                    drawCircle(base, radius = w * 0.36f, center = Offset(cx, cy + h * 0.06f))
+                    drawLine(Color(0xFF28965A), Offset(cx, cy - h * 0.15f), Offset(cx, 0f), strokeWidth = 3f)
+                }
+                IngredientType.BUN -> {
+                    drawRoundRect(base, topLeft = Offset(w * 0.08f, h * 0.22f), size = Size(w * 0.84f, h * 0.56f), cornerRadius = CornerRadius(12f, 12f))
+                    drawCircle(Color(0xFFFFF3D6), radius = 1.8f, center = Offset(cx - w * 0.15f, h * 0.36f))
+                    drawCircle(Color(0xFFFFF3D6), radius = 1.8f, center = Offset(cx + w * 0.14f, h * 0.38f))
+                }
+                IngredientType.PATTY -> {
+                    drawRoundRect(base, topLeft = Offset(w * 0.06f, h * 0.28f), size = Size(w * 0.88f, h * 0.44f), cornerRadius = CornerRadius(8f, 8f))
+                    drawLine(Color(0xFF2B120C), Offset(w * 0.25f, h * 0.35f), Offset(w * 0.45f, h * 0.65f), strokeWidth = 2.5f)
+                    drawLine(Color(0xFF2B120C), Offset(w * 0.55f, h * 0.35f), Offset(w * 0.75f, h * 0.65f), strokeWidth = 2.5f)
+                }
+                IngredientType.CHEESE -> {
+                    val path = Path().apply {
+                        moveTo(w * 0.1f, h * 0.75f)
+                        lineTo(w * 0.9f, h * 0.75f)
+                        lineTo(w * 0.75f, h * 0.2f)
+                        close()
+                    }
+                    drawPath(path, base)
+                    drawCircle(Color(0xFFE09F1F), radius = 2.5f, center = Offset(w * 0.6f, h * 0.58f))
+                }
+                IngredientType.FISH -> {
+                    drawOval(base, topLeft = Offset(w * 0.08f, h * 0.22f), size = Size(w * 0.84f, h * 0.56f))
+                    drawLine(Color(0xFFFFD8CC), Offset(w * 0.25f, h * 0.35f), Offset(w * 0.42f, h * 0.65f), strokeWidth = 2.2f)
+                    drawLine(Color(0xFFFFD8CC), Offset(w * 0.52f, h * 0.35f), Offset(w * 0.69f, h * 0.65f), strokeWidth = 2.2f)
+                }
+                IngredientType.RICE -> {
+                    drawArc(Color(0xFF5D3422), 0f, 180f, true, topLeft = Offset(w * 0.08f, h * 0.30f), size = Size(w * 0.84f, h * 0.60f))
+                    drawOval(Color.White, topLeft = Offset(w * 0.14f, h * 0.18f), size = Size(w * 0.72f, h * 0.42f))
+                }
+                IngredientType.NORI -> {
+                    drawRoundRect(base, topLeft = Offset(w * 0.14f, h * 0.14f), size = Size(w * 0.72f, h * 0.72f), cornerRadius = CornerRadius(4f, 4f))
+                }
+                IngredientType.MUSHROOM -> {
+                    drawRoundRect(Color(0xFFF3EAD8), topLeft = Offset(w * 0.36f, h * 0.46f), size = Size(w * 0.28f, h * 0.42f), cornerRadius = CornerRadius(4f, 4f))
+                    drawArc(base, 180f, 180f, true, topLeft = Offset(w * 0.10f, h * 0.12f), size = Size(w * 0.80f, h * 0.70f))
+                }
+                IngredientType.PEPPERONI -> {
+                    drawCircle(base, radius = w * 0.38f, center = Offset(cx, cy))
+                    drawCircle(Color(0xFFFFC2B8), radius = 2.0f, center = Offset(cx - w * 0.12f, cy - h * 0.10f))
+                    drawCircle(Color(0xFFFFC2B8), radius = 2.0f, center = Offset(cx + w * 0.12f, cy + h * 0.10f))
+                }
+                IngredientType.DOUGH -> {
+                    drawCircle(base, radius = w * 0.40f, center = Offset(cx, cy))
+                    drawCircle(Color(0xFFE0B46C), radius = w * 0.24f, center = Offset(cx, cy), style = Stroke(width = 2.2f))
+                }
+                IngredientType.PASTA -> {
+                    drawCircle(base, radius = w * 0.34f, center = Offset(cx, cy), style = Stroke(width = 4.5f))
+                }
+                IngredientType.SHRIMP -> {
+                    drawArc(base, 200f, 230f, false, topLeft = Offset(w * 0.14f, h * 0.18f), size = Size(w * 0.72f, h * 0.64f), style = Stroke(width = 5f))
+                }
+            }
+        }
+        // Prep indicator dot in top-right corner
+        if (spec.state == ItemPrepState.CHOPPED || spec.state == ItemPrepState.COOKED) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(if (spec.state == ItemPrepState.COOKED) Color(0xFFFF6B2B) else Color(0xFF28965A))
+                    .border(1.dp, Color.White, CircleShape)
+            )
+        }
+    }
+}
+
+@Composable
+fun PrepActionPill(
+    spec: IngredientSpec,
+    modifier: Modifier = Modifier
+) {
+    val (label, bg) = when {
+        spec.state == ItemPrepState.CHOPPED -> "CHOP" to Color(0xFF28965A)
+        spec.state == ItemPrepState.COOKED -> when (spec.type.cookMethod) {
+            CookMethod.POT, CookMethod.POT_OR_RAW, CookMethod.POT_OR_PAN, CookMethod.POT_OR_OVEN -> "POT" to Color(0xFFD96B27)
+            CookMethod.PAN, CookMethod.RAW_OR_PAN -> "PAN" to Color(0xFFE03E2D)
+            CookMethod.OVEN, CookMethod.RAW_OR_OVEN -> "OVEN" to Color(0xFF8C3B2B)
+            CookMethod.STEAMER -> "STEAM" to Color(0xFF2E9F8F)
+            CookMethod.RAW_ONLY -> "RAW" to Color(0xFF6B5B56)
+        }
+        else -> "RAW" to Color(0xFF6B5B56)
+    }
+    Surface(
+        color = bg,
+        shape = RoundedCornerShape(4.dp),
+        modifier = modifier
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            if (spec.state == ItemPrepState.CHOPPED) {
+                Icon(Icons.Filled.ContentCut, contentDescription = null, tint = Color.White, modifier = Modifier.size(8.dp))
+            } else if (spec.state == ItemPrepState.COOKED) {
+                val icon = when (spec.type.cookMethod) {
+                    CookMethod.PAN, CookMethod.RAW_OR_PAN -> Icons.Filled.Whatshot
+                    CookMethod.OVEN, CookMethod.RAW_OR_OVEN -> Icons.Filled.LocalFireDepartment
+                    else -> Icons.Filled.SoupKitchen
+                }
+                Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(8.dp))
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.ExtraBold,
+                color = Color.White,
+                maxLines = 1
+            )
+        }
+    }
+}

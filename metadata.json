@@ -1,0 +1,6 @@
+{
+  "name": "Kitchen Chaos",
+  "description": "3D co-op cooking party game with online multiplayer host/join lobbies, live voice chat, text chat, and multi-world campaign kitchens.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

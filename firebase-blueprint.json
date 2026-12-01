@@ -1,0 +1,179 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private chef profile, economy wallet, unlocked cosmetics, and career stats.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the owner." },
+        "displayName": { "type": "string", "description": "Chef display name." },
+        "chefSkinId": { "type": "string", "description": "Selected 3D chef hat identifier." },
+        "equippedOutfitId": { "type": "string", "description": "Selected 3D chef outfit/apron identifier." },
+        "equippedTrailId": { "type": "string", "description": "Selected 3D particle trail identifier." },
+        "unlockedCosmetics": { "type": "array", "description": "List of unlocked hat, outfit, and trail IDs." },
+        "coins": { "type": "integer", "description": "Chef Coins wallet balance." },
+        "gems": { "type": "integer", "description": "Golden Whisk Gems wallet balance." },
+        "totalScore": { "type": "integer", "description": "Lifetime score across solo and online games." },
+        "totalStars": { "type": "integer", "description": "Total campaign stars earned." },
+        "ordersServed": { "type": "integer", "description": "Lifetime orders delivered." },
+        "gamesPlayed": { "type": "integer", "description": "Total shifts completed." },
+        "dailyOrdersProgress": { "type": "integer", "description": "Progress counter for daily dish challenges." },
+        "dailyShiftsProgress": { "type": "integer", "description": "Progress counter for daily shift challenges." },
+        "dailyClaimedIds": { "type": "array", "description": "Challenge IDs claimed by the chef." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
+      },
+      "required": [
+        "userId", "displayName", "chefSkinId", "equippedOutfitId", "equippedTrailId",
+        "unlockedCosmetics", "coins", "gems", "totalScore", "totalStars",
+        "ordersServed", "gamesPlayed", "dailyOrdersProgress", "dailyShiftsProgress",
+        "dailyClaimedIds", "createdAt", "updatedAt"
+      ]
+    },
+    "LevelProgress": {
+      "title": "LevelProgress",
+      "description": "Per-level star rating and high score for a user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the owner." },
+        "levelId": { "type": "string", "description": "Level identifier such as w1_l1." },
+        "stars": { "type": "integer", "description": "Best stars earned (0 to 3)." },
+        "highScore": { "type": "integer", "description": "Highest score achieved on this level." },
+        "ordersCompleted": { "type": "integer", "description": "Best orders served on this level." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
+      },
+      "required": ["userId", "levelId", "stars", "highScore", "ordersCompleted", "createdAt", "updatedAt"]
+    },
+    "MultiplayerRoom": {
+      "title": "MultiplayerRoom",
+      "description": "Online co-op kitchen lobby and session metadata.",
+      "type": "object",
+      "properties": {
+        "roomCode": { "type": "string", "description": "6-character join code matching document ID." },
+        "hostId": { "type": "string", "description": "Firebase Auth UID of the room host." },
+        "hostName": { "type": "string", "description": "Display name of the host chef." },
+        "roomName": { "type": "string", "description": "Custom kitchen lobby title." },
+        "worldIndex": { "type": "integer", "description": "Selected world index (0-5)." },
+        "levelIndex": { "type": "integer", "description": "Selected level index (0-3)." },
+        "status": { "type": "string", "enum": ["waiting", "playing", "finished"], "description": "Current lifecycle status of the room." },
+        "publicRoom": { "type": "boolean", "description": "Whether the room appears in the public lobby browser." },
+        "maxPlayers": { "type": "integer", "description": "Maximum allowed chefs (2-4)." },
+        "memberUids": { "type": "array", "description": "List of UIDs currently in the room (max 4)." },
+        "playerCount": { "type": "integer", "description": "Current number of chefs in the room." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
+      },
+      "required": ["roomCode", "hostId", "hostName", "roomName", "worldIndex", "levelIndex", "status", "publicRoom", "maxPlayers", "memberUids", "playerCount", "createdAt", "updatedAt"]
+    },
+    "RoomPlayer": {
+      "title": "RoomPlayer",
+      "description": "Real-time 3D chef transform, held item, and action request for a room participant.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID matching document ID." },
+        "displayName": { "type": "string", "description": "Chef display name." },
+        "chefSkinId": { "type": "string", "description": "Selected 3D chef hat ID." },
+        "equippedOutfitId": { "type": "string", "description": "Selected 3D chef outfit ID." },
+        "colorIndex": { "type": "integer", "description": "Player accent color slot (0-3)." },
+        "ready": { "type": "boolean", "description": "Lobby ready flag." },
+        "posX": { "type": "number", "description": "Chef X coordinate in 3D kitchen." },
+        "posZ": { "type": "number", "description": "Chef Z coordinate in 3D kitchen." },
+        "facingYaw": { "type": "number", "description": "Chef facing yaw angle in radians." },
+        "holdingItem": { "type": "string", "description": "Encoded held item state." },
+        "dashing": { "type": "boolean", "description": "Whether chef is dashing." },
+        "chopping": { "type": "boolean", "description": "Whether chef is currently chopping." },
+        "actionSeq": { "type": "integer", "description": "Monotonic client action sequence counter." },
+        "actionType": { "type": "string", "description": "Latest action command sent to host." },
+        "memberUids": { "type": "array", "description": "Denormalized room member UIDs for rule isolation." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
+      },
+      "required": ["userId", "displayName", "chefSkinId", "colorIndex", "ready", "posX", "posZ", "facingYaw", "holdingItem", "dashing", "chopping", "actionSeq", "actionType", "memberUids", "createdAt", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Real-time lobby or in-game chat message or quick kitchen callout.",
+      "type": "object",
+      "properties": {
+        "senderId": { "type": "string", "description": "UID of the message sender." },
+        "senderName": { "type": "string", "description": "Chef display name of sender." },
+        "text": { "type": "string", "description": "Chat message body." },
+        "callout": { "type": "boolean", "description": "True if triggered from quick kitchen callout buttons." },
+        "memberUids": { "type": "array", "description": "Denormalized room member UIDs." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on send." }
+      },
+      "required": ["senderId", "senderName", "text", "callout", "memberUids", "createdAt"]
+    },
+    "VoicePacket": {
+      "title": "VoicePacket",
+      "description": "Low-latency compressed audio chunk for online multiplayer voice chat.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "UID of speaker matching document ID." },
+        "displayName": { "type": "string", "description": "Chef display name of speaker." },
+        "speaking": { "type": "boolean", "description": "Active voice activity flag." },
+        "audioLevel": { "type": "number", "description": "Normalized mic RMS level (0.0 to 1.0)." },
+        "seq": { "type": "integer", "description": "Monotonic audio packet sequence number." },
+        "audioData": { "type": "string", "description": "Base64-encoded IMA-ADPCM 8kHz voice frame." },
+        "memberUids": { "type": "array", "description": "Denormalized room member UIDs." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on packet update." }
+      },
+      "required": ["userId", "displayName", "speaking", "audioLevel", "seq", "audioData", "memberUids", "updatedAt"]
+    },
+    "RoomGameState": {
+      "title": "RoomGameState",
+      "description": "Authoritative host-synced kitchen simulation snapshot.",
+      "type": "object",
+      "properties": {
+        "hostId": { "type": "string", "description": "UID of the authoritative room host." },
+        "matchPhase": { "type": "string", "enum": ["lobby", "playing", "results"], "description": "Match phase inside active session." },
+        "worldIndex": { "type": "integer", "description": "World index (0-5)." },
+        "levelIndex": { "type": "integer", "description": "Level index (0-3)." },
+        "tick": { "type": "integer", "description": "Simulation tick counter." },
+        "remainingSec": { "type": "integer", "description": "Remaining shift seconds." },
+        "score": { "type": "integer", "description": "Team score." },
+        "combo": { "type": "integer", "description": "Current delivery tip streak." },
+        "ordersServed": { "type": "integer", "description": "Orders completed this shift." },
+        "ordersFailed": { "type": "integer", "description": "Orders expired this shift." },
+        "orders": { "type": "array", "description": "Active order ticket maps." },
+        "stations": { "type": "array", "description": "Dynamic station state maps." },
+        "processedSeqs": { "type": "object", "description": "Map of player UID to last processed actionSeq." },
+        "chefItems": { "type": "object", "description": "Authoritative held item per player UID." },
+        "memberUids": { "type": "array", "description": "Denormalized room member UIDs." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on sync." }
+      },
+      "required": ["hostId", "matchPhase", "worldIndex", "levelIndex", "tick", "remainingSec", "score", "combo", "ordersServed", "ordersFailed", "orders", "stations", "processedSeqs", "chefItems", "memberUids", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private chef profile, economy wallet, and lifetime progression."
+    },
+    "/users/{userId}/progress/{levelId}": {
+      "schema": { "$ref": "#/entities/LevelProgress" },
+      "description": "Per-level stars and high scores."
+    },
+    "/rooms/{roomCode}": {
+      "schema": { "$ref": "#/entities/MultiplayerRoom" },
+      "description": "Online co-op kitchen lobby rooms."
+    },
+    "/rooms/{roomCode}/players/{playerId}": {
+      "schema": { "$ref": "#/entities/RoomPlayer" },
+      "description": "Per-player chef state and actions inside a room."
+    },
+    "/rooms/{roomCode}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Real-time text chat and kitchen callouts."
+    },
+    "/rooms/{roomCode}/voice/{speakerId}": {
+      "schema": { "$ref": "#/entities/VoicePacket" },
+      "description": "Real-time voice chat audio frames."
+    },
+    "/rooms/{roomCode}/gameState/{stateId}": {
+      "schema": { "$ref": "#/entities/RoomGameState" },
+      "description": "Authoritative kitchen simulation state (document id: current)."
+    }
+  }
+}
