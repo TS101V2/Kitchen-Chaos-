@@ -21,8 +21,17 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -36,7 +45,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -410,6 +421,383 @@ fun PrepActionPill(
                 fontWeight = FontWeight.ExtraBold,
                 color = Color.White,
                 maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+fun ResultStatTile(
+    label: String,
+    value: String,
+    accent: Color,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = WarmCreamBg,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.2.dp, CocoaOutline.copy(alpha = 0.45f)),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.ExtraBold,
+                color = accent,
+                maxLines = 1
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = com.example.ui.theme.CocoaMuted,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+fun OvercookedRecipeGuideOverlay(
+    guide: com.example.model.KitchenGuideInfo,
+    isSoloMode: Boolean,
+    onDismiss: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xC8140B08))
+            .clickable(enabled = false) {}
+            .safeDrawingPadding()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        OvercookedPanel(
+            modifier = Modifier
+                .widthIn(max = 680.dp)
+                .fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    color = Color(guide.level.worldTheme.accentHex),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.5.dp, CocoaOutline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = guide.bannerTitle,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = Color.White,
+                                maxLines = 1
+                            )
+                            Text(
+                                text = "${guide.level.worldTheme.title} • ${guide.level.title}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White.copy(alpha = 0.92f)
+                            )
+                        }
+                        Surface(
+                            color = Color(0xCC261712),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text(
+                                text = if (isSoloMode) "TIMER PAUSED" else "LIVE SHIFT",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = SaffronGold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .verticalScroll(androidx.compose.foundation.rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    guide.level.recipes.forEach { recipe ->
+                        val isNew = recipe.id in guide.newRecipes
+                        Surface(
+                            color = WarmCreamBg,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(
+                                width = if (isNew) 2.dp else 1.dp,
+                                color = if (isNew) SaffronGold else CocoaOutline.copy(alpha = 0.45f)
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        if (isNew) {
+                                            Surface(
+                                                color = FlameTerracotta,
+                                                shape = RoundedCornerShape(6.dp)
+                                            ) {
+                                                Text(
+                                                    text = "NEW!",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.ExtraBold,
+                                                    color = Color.White,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            text = recipe.name,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            color = EspressoInk
+                                        )
+                                    }
+                                    Surface(
+                                        color = com.example.ui.theme.BasilGreen.copy(alpha = 0.16f),
+                                        shape = RoundedCornerShape(6.dp)
+                                    ) {
+                                        Text(
+                                            text = "+${recipe.points} pts",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = com.example.ui.theme.BasilGreen,
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+
+                                Row(
+                                    modifier = Modifier.horizontalScroll(androidx.compose.foundation.rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    recipe.requiredIngredients.forEach { spec ->
+                                        val newIng = spec.type in guide.newIngredients
+                                        Surface(
+                                            color = WarmCardLight,
+                                            shape = RoundedCornerShape(8.dp),
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (newIng) SaffronGold else CocoaOutline.copy(alpha = 0.3f)
+                                            )
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                            ) {
+                                                IngredientIconBadge(spec = spec, sizeDp = 24.dp)
+                                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                    Text(
+                                                        text = spec.type.displayName,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = EspressoInk
+                                                    )
+                                                    PrepActionPill(spec = spec)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Text(
+                                    text = com.example.model.LevelGuideCatalog.buildPrepStepsText(recipe),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = com.example.ui.theme.CocoaMuted,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+
+                    if (guide.mechanicTips.isNotEmpty()) {
+                        guide.mechanicTips.forEach { tip ->
+                            Surface(
+                                color = Color(tip.badgeHex).copy(alpha = 0.12f),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.2.dp, Color(tip.badgeHex))
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = tip.title,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = EspressoInk
+                                    )
+                                    Text(
+                                        text = tip.detail,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = EspressoInk
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                OvercookedTactileButton(
+                    text = "LET'S COOK!",
+                    color = com.example.ui.theme.BasilGreen,
+                    height = 44.dp,
+                    tag = "guide_start_button",
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = onDismiss
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun HudMiniIconButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    bg: Color,
+    desc: String,
+    tag: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        color = bg,
+        shape = CircleShape,
+        border = BorderStroke(1.5.dp, Color.White.copy(alpha = 0.4f)),
+        modifier = Modifier.size(38.dp)
+    ) {
+        androidx.compose.material3.IconButton(onClick = onClick, modifier = Modifier.testTag(tag)) {
+            androidx.compose.material3.Icon(icon, contentDescription = desc, tint = Color.White, modifier = Modifier.size(18.dp))
+        }
+    }
+}
+
+@Composable
+fun ArcadeCircleButton(
+    label: String,
+    color: Color,
+    sizeDp: Int,
+    tag: String,
+    textColor: Color = Color.White,
+    onClick: () -> Unit
+) {
+    Surface(
+        color = color,
+        shape = CircleShape,
+        border = BorderStroke(2.5.dp, CocoaOutline),
+        shadowElevation = 5.dp,
+        modifier = Modifier
+            .size(sizeDp.dp)
+            .clickable(onClick = onClick)
+            .testTag(tag)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Text(
+                text = label,
+                color = textColor,
+                fontSize = if (sizeDp >= 60) 13.sp else 10.sp,
+                fontWeight = FontWeight.ExtraBold
+            )
+        }
+    }
+}
+
+@Composable
+fun VirtualJoystick(
+    modifier: Modifier = Modifier,
+    scaleFactor: Float = 1.0f,
+    onStickMoved: (Float, Float) -> Unit
+) {
+    var knobOffset by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
+    val clampedScale = scaleFactor.coerceIn(0.85f, 1.25f)
+    val baseSize = (104f * clampedScale).dp
+    val outerRadiusPx = 98f * clampedScale
+
+    Box(
+        modifier = modifier
+            .size(baseSize)
+            .pointerInput(clampedScale) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val center = androidx.compose.ui.geometry.Offset(size.width / 2f, size.height / 2f)
+
+                    fun updateFromPos(pos: androidx.compose.ui.geometry.Offset) {
+                        val delta = pos - center
+                        val dist = kotlin.math.hypot(delta.x, delta.y)
+                        val clamped = if (dist > outerRadiusPx) {
+                            androidx.compose.ui.geometry.Offset(delta.x * outerRadiusPx / dist, delta.y * outerRadiusPx / dist)
+                        } else delta
+                        knobOffset = clamped
+                        onStickMoved(
+                            (clamped.x / outerRadiusPx).coerceIn(-1f, 1f),
+                            (clamped.y / outerRadiusPx).coerceIn(-1f, 1f)
+                        )
+                    }
+
+                    updateFromPos(down.position)
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) {
+                            knobOffset = androidx.compose.ui.geometry.Offset.Zero
+                            onStickMoved(0f, 0f)
+                            break
+                        }
+                        updateFromPos(change.position)
+                        change.consume()
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val center = androidx.compose.ui.geometry.Offset(size.width / 2f, size.height / 2f)
+            drawCircle(
+                color = Color(0x551E1614),
+                radius = size.minDimension * 0.48f,
+                center = center
+            )
+            drawCircle(
+                color = Color(0x66FFF4E3),
+                radius = size.minDimension * 0.46f,
+                center = center,
+                style = Stroke(width = 3f)
+            )
+            drawCircle(
+                color = Color(0xEBFFF8F0),
+                radius = size.minDimension * 0.21f,
+                center = center + knobOffset
+            )
+            drawCircle(
+                color = CocoaOutline,
+                radius = size.minDimension * 0.21f,
+                center = center + knobOffset,
+                style = Stroke(width = 2.5f)
             )
         }
     }
