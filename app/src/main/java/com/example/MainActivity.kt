@@ -33,6 +33,7 @@ import com.example.data.isFirebaseConfigured
 import com.example.data.safeAuthStateFlow
 import com.example.data.safeCurrentFirebaseUser
 import com.example.data.signOut
+import com.example.update.AppUpdaterRepository
 import com.example.ui.AppScreen
 import com.example.ui.AuthScreen
 import com.example.ui.CampaignScreen
@@ -126,7 +127,8 @@ fun AppContent() {
                             currentUserId = uid,
                             initialDisplayName = displayName,
                             settingsPreferences = SettingsPreferences(app),
-                            deviceProfile = DeviceCapabilityDetector.detect(app)
+                            deviceProfile = DeviceCapabilityDetector.detect(app),
+                            updaterRepository = AppUpdaterRepository(app)
                         )
                     }
                 }

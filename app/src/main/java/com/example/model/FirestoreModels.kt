@@ -158,3 +158,21 @@ data class RoomGameState(
         )
     }
 }
+
+@Keep
+@IgnoreExtraProperties
+data class AppReleaseConfig(
+    @DocumentId val id: String = "",
+    val latestVersionCode: Long = 1L,
+    val latestVersionName: String = "1.0",
+    val minSupportedVersionCode: Long = 1L,
+    val releaseTag: String = "v1.0",
+    val githubOwner: String = "TS101V2",
+    val githubRepo: String = "Kitchen-Chaos-",
+    val downloadUrl: String = "https://github.com/TS101V2/Kitchen-Chaos-/releases",
+    val releaseNotes: String = "",
+    val forceUpdate: Boolean = false,
+    val publishedByUid: String = "",
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+

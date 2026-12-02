@@ -295,3 +295,85 @@ test("Multiplayer room host (sequential room then batch player+gameState), join,
     })
   );
 });
+
+test("AppReleaseConfig (/appConfig/release): signed-in read-only, verified admin publish, and spoofing/invalid guards", async () => {
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: "bob@example.com", email_verified: true }).firestore();
+  const spoofedAdminDb = testEnv.authenticatedContext(CHARLIE_UID, { email: "aftsdv2@gmail.com", email_verified: false }).firestore();
+  const ownerAdminDb = testEnv.authenticatedContext(ALICE_UID, { email: "aftsdv2@gmail.com", email_verified: true }).firestore();
+  const t = nowPast();
+
+  const validRelease = {
+    latestVersionCode: 2,
+    latestVersionName: "1.1.0",
+    minSupportedVersionCode: 1,
+    releaseTag: "v1.1.0",
+    githubOwner: "TS101V2",
+    githubRepo: "Kitchen-Chaos-",
+    downloadUrl: "https://github.com/TS101V2/Kitchen-Chaos-/releases/tag/v1.1.0",
+    releaseNotes: "Added co-op updates and performance fixes",
+    forceUpdate: false,
+    publishedByUid: ALICE_UID,
+    updatedAt: t,
+  };
+
+  // Non-admin and unverified email spoofers cannot create release config
+  await assertFails(unauthDb.collection("appConfig").doc("release").set(validRelease));
+  await assertFails(bobDb.collection("appConfig").doc("release").set({ ...validRelease, publishedByUid: BOB_UID }));
+  await assertFails(spoofedAdminDb.collection("appConfig").doc("release").set({ ...validRelease, publishedByUid: CHARLIE_UID }));
+
+  // Verified owner admin publishes release config cleanly
+  await assertSucceeds(ownerAdminDb.collection("appConfig").doc("release").set(validRelease));
+
+  // Unauthenticated still blocked from reading; signed-in users can get 'release' doc but NOT list collection or read arbitrary docs
+  await assertFails(unauthDb.collection("appConfig").doc("release").get());
+  await assertSucceeds(bobDb.collection("appConfig").doc("release").get());
+  await assertFails(bobDb.collection("appConfig").get());
+  await assertFails(bobDb.collection("appConfig").doc("other").get());
+
+  // Non-admin cannot modify or delete release config
+  await assertFails(
+    bobDb.collection("appConfig").doc("release").update({
+      latestVersionCode: 99,
+      publishedByUid: BOB_UID,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertFails(bobDb.collection("appConfig").doc("release").delete());
+
+  // Admin rejects non-HTTPS URLs, ghost keys, or invalid minSupportedVersionCode
+  await assertFails(
+    ownerAdminDb.collection("appConfig").doc("release").update({
+      downloadUrl: "http://insecure.example.com/app.apk",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertFails(
+    ownerAdminDb.collection("appConfig").doc("release").update({
+      minSupportedVersionCode: 99,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertFails(
+    ownerAdminDb.collection("appConfig").doc("release").update({
+      ghostField: "bad",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Valid admin update succeeds
+  await assertSucceeds(
+    ownerAdminDb.collection("appConfig").doc("release").update({
+      latestVersionCode: 3,
+      latestVersionName: "1.2.0",
+      releaseTag: "v1.2.0",
+      updatedAt: new Date(Date.now() - 400),
+    })
+  );
+
+  // Admins registry cannot be modified from client SDK
+  await assertFails(
+    bobDb.collection("admins").doc(BOB_UID).set({ role: "admin" })
+  );
+});
+

@@ -151,6 +151,8 @@ fun GameScreen(viewModel: KitchenViewModel) {
     val resolvedProfile by viewModel.resolvedRenderProfile.collectAsStateWithLifecycle()
     val liveFps by viewModel.liveFps.collectAsStateWithLifecycle()
     val liveFrameMs by viewModel.liveFrameMs.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
+    val publishingRelease by viewModel.publishingRelease.collectAsStateWithLifecycle()
     val sfxMuted by viewModel.sfxMuted.collectAsStateWithLifecycle()
     val bgmMuted by viewModel.bgmMuted.collectAsStateWithLifecycle()
     val lastShiftReward by viewModel.lastShiftReward.collectAsStateWithLifecycle()
@@ -820,6 +822,11 @@ fun GameScreen(viewModel: KitchenViewModel) {
                 onApplyRecommended = { viewModel.applyRecommendedPreset() },
                 onTestAudio = { viewModel.playAudioTestMix() },
                 onResetDefaults = { viewModel.resetSettingsToDefaults() },
+                updateState = updateState,
+                canPublishRelease = viewModel.canPublishRelease,
+                publishingRelease = publishingRelease,
+                onCheckForUpdates = { viewModel.checkForUpdates(manual = true) },
+                onPublishReleaseToFirebase = { viewModel.publishLatestGitHubToFirebase() },
                 onDismiss = { settingsOpen = false }
             )
         }

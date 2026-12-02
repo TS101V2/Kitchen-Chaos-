@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -43,6 +44,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -61,6 +63,7 @@ import com.example.ui.theme.CocoaOutline
 import com.example.ui.theme.EspressoInk
 import com.example.ui.theme.FlameTerracotta
 import com.example.ui.theme.SaffronGold
+import com.example.update.UpdateCheckState
 
 @Composable
 fun MainMenuScreen(
@@ -74,6 +77,10 @@ fun MainMenuScreen(
     val settings by viewModel.settingsState.collectAsStateWithLifecycle()
     val liveFps by viewModel.liveFps.collectAsStateWithLifecycle()
     val liveFrameMs by viewModel.liveFrameMs.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
+    val showUpdateDialog by viewModel.showUpdateDialog.collectAsStateWithLifecycle()
+    val publishingRelease by viewModel.publishingRelease.collectAsStateWithLifecycle()
+    val context = LocalContext.current
     var showSettings by remember { mutableStateOf(false) }
 
     val profile = (profileUi as? UiState.Success)?.data
@@ -141,6 +148,29 @@ fun MainMenuScreen(
                                 .padding(10.dp),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
+                            if (updateState is UpdateCheckState.UpdateAvailable) {
+                                Surface(
+                                    color = SaffronGold,
+                                    shape = CircleShape,
+                                    border = BorderStroke(1.5.dp, EspressoInk),
+                                    modifier = Modifier.size(48.dp)
+                                ) {
+                                    IconButton(
+                                        onClick = {
+                                            viewModel.playUiClick()
+                                            viewModel.openUpdateDialog()
+                                        },
+                                        modifier = Modifier.testTag("menu_update_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.SystemUpdate,
+                                            contentDescription = "Update available",
+                                            tint = EspressoInk,
+                                            modifier = Modifier.size(22.dp)
+                                        )
+                                    }
+                                }
+                            }
                             Surface(
                                 color = Color(0xB81E1614),
                                 shape = CircleShape,
@@ -339,10 +369,30 @@ fun MainMenuScreen(
                 onApplyRecommended = { viewModel.applyRecommendedPreset() },
                 onTestAudio = { viewModel.playAudioTestMix() },
                 onResetDefaults = { viewModel.resetSettingsToDefaults() },
+                updateState = updateState,
+                canPublishRelease = viewModel.canPublishRelease,
+                publishingRelease = publishingRelease,
+                onCheckForUpdates = { viewModel.checkForUpdates(manual = true) },
+                onOpenUpdateDialog = {
+                    showSettings = false
+                    viewModel.openUpdateDialog()
+                },
+                onPublishReleaseToFirebase = { viewModel.publishLatestGitHubToFirebase() },
                 onDismiss = {
                     viewModel.playUiClick()
                     showSettings = false
                 }
+            )
+        }
+
+        val currentUpdate = updateState
+        if (showUpdateDialog && currentUpdate is UpdateCheckState.UpdateAvailable) {
+            UpdateAvailableDialog(
+                info = currentUpdate.info,
+                onDownloadUpdate = { viewModel.launchUpdateDownload(context) },
+                onOpenGitHub = { viewModel.openReleaseNotesPage(context) },
+                onSkipVersion = { viewModel.skipUpdateVersion(currentUpdate.info.releaseTag) },
+                onDismiss = { viewModel.dismissUpdateDialog() }
             )
         }
     }

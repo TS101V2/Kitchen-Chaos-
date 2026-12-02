@@ -14,6 +14,13 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function isAdmin() {
+      return isSignedIn() &&
+             (exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+              (request.auth.token.email == 'aftsdv2@gmail.com' &&
+               request.auth.token.email_verified == true));
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -130,6 +137,19 @@ service cloud.firestore {
              data.processedSeqs is map &&
              data.chefItems is map &&
              isValidMemberList(data.memberUids);
+    }
+
+    function isValidAppReleaseConfig(data) {
+      return data.latestVersionCode is int && data.latestVersionCode >= 1 && data.latestVersionCode <= 1000000 &&
+             data.minSupportedVersionCode is int && data.minSupportedVersionCode >= 1 && data.minSupportedVersionCode <= data.latestVersionCode &&
+             data.latestVersionName is string && data.latestVersionName.size() >= 1 && data.latestVersionName.size() <= 32 &&
+             data.releaseTag is string && data.releaseTag.size() >= 1 && data.releaseTag.size() <= 40 &&
+             data.githubOwner is string && data.githubOwner.size() >= 1 && data.githubOwner.size() <= 60 &&
+             data.githubRepo is string && data.githubRepo.size() >= 1 && data.githubRepo.size() <= 80 &&
+             data.downloadUrl is string && data.downloadUrl.size() >= 8 && data.downloadUrl.size() <= 400 && data.downloadUrl.matches('^https://.*') &&
+             data.releaseNotes is string && data.releaseNotes.size() <= 1500 &&
+             data.forceUpdate is bool &&
+             data.publishedByUid is string && data.publishedByUid.size() >= 1 && data.publishedByUid.size() <= 128;
     }
 
     // 1. Private User Profile & Campaign Progress & Economy
@@ -391,6 +411,49 @@ service cloud.firestore {
                          stateId == 'current' &&
                          existing().hostId == request.auth.uid;
       }
+    }
+
+    // 3. Read-only Admin Registry (bootstrap managed via console / trusted backend)
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidId(adminId) && request.auth.uid == adminId;
+      allow list, create, update, delete: if false;
+    }
+
+    // 4. App Auto-Updater Release Config (single document: /appConfig/release)
+    match /appConfig/{configId} {
+      allow get: if isSignedIn() && isValidId(configId) && configId == 'release';
+      allow list: if false;
+
+      allow create: if isAdmin() &&
+                       isValidId(configId) &&
+                       configId == 'release' &&
+                       incoming().publishedByUid == request.auth.uid &&
+                       incoming().keys().hasAll([
+                         'latestVersionCode', 'latestVersionName', 'minSupportedVersionCode',
+                         'releaseTag', 'githubOwner', 'githubRepo', 'downloadUrl',
+                         'releaseNotes', 'forceUpdate', 'publishedByUid', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'latestVersionCode', 'latestVersionName', 'minSupportedVersionCode',
+                         'releaseTag', 'githubOwner', 'githubRepo', 'downloadUrl',
+                         'releaseNotes', 'forceUpdate', 'publishedByUid', 'updatedAt'
+                       ]) &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       isValidAppReleaseConfig(incoming());
+
+      allow update: if isAdmin() &&
+                       isValidId(configId) &&
+                       configId == 'release' &&
+                       isValidAppReleaseConfig(incoming()) &&
+                       incoming().publishedByUid == request.auth.uid &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'latestVersionCode', 'latestVersionName', 'minSupportedVersionCode',
+                         'releaseTag', 'githubOwner', 'githubRepo', 'downloadUrl',
+                         'releaseNotes', 'forceUpdate', 'publishedByUid', 'updatedAt'
+                       ]);
+
+      allow delete: if isAdmin() && isValidId(configId) && configId == 'release';
     }
   }
 }

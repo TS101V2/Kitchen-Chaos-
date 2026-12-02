@@ -89,7 +89,11 @@ data class GameSettings(
     // Device & Performance
     val lowEndDeviceMode: Boolean = false,
     val batterySaverMode: Boolean = false,
-    val showFpsCounter: Boolean = false
+    val showFpsCounter: Boolean = false,
+
+    // Auto-Updater (Firebase + GitHub)
+    val autoCheckUpdates: Boolean = true,
+    val skippedUpdateTag: String = ""
 ) {
     fun clamped(): GameSettings = copy(
         sfxVolume = sfxVolume.coerceIn(0f, 1f),
@@ -293,7 +297,9 @@ class SettingsPreferences(context: Context) {
             interfaceAnimationsEnabled = prefs.getBoolean("ui_animations", true),
             lowEndDeviceMode = prefs.getBoolean("low_end_mode", false),
             batterySaverMode = prefs.getBoolean("battery_saver", false),
-            showFpsCounter = prefs.getBoolean("show_fps", false)
+            showFpsCounter = prefs.getBoolean("show_fps", false),
+            autoCheckUpdates = prefs.getBoolean("auto_check_updates", true),
+            skippedUpdateTag = prefs.getString("skipped_update_tag", "") ?: ""
         ).clamped()
     }
 
@@ -337,6 +343,8 @@ class SettingsPreferences(context: Context) {
             .putBoolean("low_end_mode", c.lowEndDeviceMode)
             .putBoolean("battery_saver", c.batterySaverMode)
             .putBoolean("show_fps", c.showFpsCounter)
+            .putBoolean("auto_check_updates", c.autoCheckUpdates)
+            .putString("skipped_update_tag", c.skippedUpdateTag.take(40))
             .apply()
     }
 }

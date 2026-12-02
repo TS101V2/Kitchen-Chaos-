@@ -1,5 +1,6 @@
 package com.example.ui
 
+import android.content.Context
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -14,6 +15,9 @@ import com.example.data.QualityPreset
 import com.example.data.ResolvedRenderProfile
 import com.example.data.SettingsPreferences
 import com.example.engine.KitchenSimulation
+import com.example.model.AppReleaseConfig
+import com.example.update.AppUpdaterRepository
+import com.example.update.UpdateCheckState
 import com.example.model.ChatMessage
 import com.example.model.ChefOutfit
 import com.example.model.ChefSkin
@@ -71,7 +75,8 @@ class KitchenViewModel(
         isLowRamDevice = false,
         isEmulatorOrWeakGpu = false,
         recommendedPreset = QualityPreset.HIGH
-    )
+    ),
+    private val updaterRepository: AppUpdaterRepository? = null
 ) : ViewModel() {
 
     val sfx = SoundEffectsEngine()
@@ -116,6 +121,18 @@ class KitchenViewModel(
     private val _lastShiftReward = MutableStateFlow<ShiftRewardSummary?>(null)
     val lastShiftReward = _lastShiftReward.asStateFlow()
 
+    private val _updateState = MutableStateFlow<UpdateCheckState>(UpdateCheckState.Idle)
+    val updateState = _updateState.asStateFlow()
+
+    private val _showUpdateDialog = MutableStateFlow(false)
+    val showUpdateDialog = _showUpdateDialog.asStateFlow()
+
+    private val _publishingRelease = MutableStateFlow(false)
+    val publishingRelease = _publishingRelease.asStateFlow()
+
+    val canPublishRelease: Boolean
+        get() = updaterRepository?.isCurrentUserAdmin() == true
+
     @Volatile
     var currentSimulation: KitchenSimulation? = null
         private set
@@ -151,6 +168,21 @@ class KitchenViewModel(
         viewModelScope.launch {
             repository.ensureUserProfile(initialDisplayName).onFailure { err ->
                 _statusMessage.value = err.localizedMessage ?: "Failed to load chef profile"
+            }
+        }
+        val updater = updaterRepository
+        if (updater != null) {
+            viewModelScope.launch {
+                if (_settingsState.value.autoCheckUpdates) {
+                    checkForUpdates(manual = false)
+                }
+            }
+            viewModelScope.launch {
+                updater.observeFirebaseRelease().collect { fbConfig ->
+                    if (fbConfig != null && _settingsState.value.autoCheckUpdates) {
+                        checkForUpdates(manual = false, firebaseOverride = fbConfig)
+                    }
+                }
             }
         }
     }
@@ -335,6 +367,94 @@ class KitchenViewModel(
     fun updateLiveFpsTelemetry(fps: Int, frameMs: Float) {
         if (_liveFps.value != fps) _liveFps.value = fps
         if (kotlin.math.abs(_liveFrameMs.value - frameMs) > 0.3f) _liveFrameMs.value = frameMs
+    }
+
+    fun checkForUpdates(manual: Boolean = true, firebaseOverride: AppReleaseConfig? = null) {
+        val updater = updaterRepository ?: return
+        viewModelScope.launch {
+            if (manual || _updateState.value !is UpdateCheckState.UpdateAvailable) {
+                _updateState.value = UpdateCheckState.Checking
+            }
+            updater.checkForUpdates(firebaseOverride).fold(
+                onSuccess = { info ->
+                    if (info.isUpdateAvailable) {
+                        _updateState.value = UpdateCheckState.UpdateAvailable(info)
+                        val skipped = _settingsState.value.skippedUpdateTag == info.releaseTag
+                        if (manual || info.isMandatory || !skipped) {
+                            _showUpdateDialog.value = true
+                        }
+                    } else {
+                        _updateState.value = UpdateCheckState.UpToDate(
+                            checkedAtMs = System.currentTimeMillis(),
+                            latestVersionName = info.latestVersionName,
+                            sourceLabel = info.source.label
+                        )
+                        if (manual) {
+                            _statusMessage.value = "Kitchen Chaos is up to date (v${info.currentVersionName})."
+                        }
+                    }
+                },
+                onFailure = { err ->
+                    val msg = err.localizedMessage ?: "Unable to check for updates"
+                    _updateState.value = UpdateCheckState.Error(msg)
+                    if (manual) {
+                        _statusMessage.value = msg
+                    }
+                }
+            )
+        }
+    }
+
+    fun openUpdateDialog() {
+        if (_updateState.value is UpdateCheckState.UpdateAvailable) {
+            _showUpdateDialog.value = true
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        val current = _updateState.value
+        if (current is UpdateCheckState.UpdateAvailable && current.info.isMandatory) return
+        _showUpdateDialog.value = false
+    }
+
+    fun skipUpdateVersion(tag: String) {
+        updateSettings(_settingsState.value.copy(skippedUpdateTag = tag))
+        _showUpdateDialog.value = false
+        _statusMessage.value = "Skipped update $tag."
+    }
+
+    fun launchUpdateDownload(context: Context) {
+        val current = _updateState.value as? UpdateCheckState.UpdateAvailable ?: return
+        val opened = updaterRepository?.openUpdateUrl(context, current.info.downloadUrl) ?: false
+        if (!opened) {
+            _statusMessage.value = "No browser app available to open GitHub release link."
+        }
+    }
+
+    fun openReleaseNotesPage(context: Context) {
+        val current = _updateState.value as? UpdateCheckState.UpdateAvailable ?: return
+        val opened = updaterRepository?.openUpdateUrl(context, current.info.releasePageUrl) ?: false
+        if (!opened) {
+            _statusMessage.value = "No browser app available to open GitHub release notes."
+        }
+    }
+
+    fun publishLatestGitHubToFirebase() {
+        val updater = updaterRepository ?: return
+        if (_publishingRelease.value) return
+        viewModelScope.launch {
+            _publishingRelease.value = true
+            updater.publishGitHubReleaseToFirebase().fold(
+                onSuccess = { published ->
+                    _statusMessage.value = "Synced ${published.releaseTag} to Firebase!"
+                    checkForUpdates(manual = false, firebaseOverride = published)
+                },
+                onFailure = { err ->
+                    _statusMessage.value = err.localizedMessage ?: "Failed to sync release to Firebase."
+                }
+            )
+            _publishingRelease.value = false
+        }
     }
 
     private fun applySettingsToEngines(settings: GameSettings) {

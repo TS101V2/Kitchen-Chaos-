@@ -61,6 +61,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.example.BuildConfig
 import com.example.data.DevicePerformanceProfile
 import com.example.data.GameSettings
 import com.example.data.QualityPreset
@@ -72,6 +73,7 @@ import com.example.ui.theme.EspressoInk
 import com.example.ui.theme.FlameTerracotta
 import com.example.ui.theme.SaffronGold
 import com.example.ui.theme.WarmCreamBg
+import com.example.update.UpdateCheckState
 import kotlin.math.roundToInt
 
 private enum class SettingsTab(
@@ -111,7 +113,13 @@ fun KitchenSettingsDialog(
         )
     },
     onTestAudio: () -> Unit = {},
-    onResetDefaults: () -> Unit = { onUpdate(GameSettings()) }
+    onResetDefaults: () -> Unit = { onUpdate(GameSettings()) },
+    updateState: UpdateCheckState = UpdateCheckState.Idle,
+    canPublishRelease: Boolean = false,
+    publishingRelease: Boolean = false,
+    onCheckForUpdates: () -> Unit = {},
+    onOpenUpdateDialog: () -> Unit = {},
+    onPublishReleaseToFirebase: () -> Unit = {}
 ) {
     var activeTab by remember { mutableStateOf(SettingsTab.GAMEPLAY) }
     val resolved = remember(settings, deviceProfile.recommendedPreset) {
@@ -239,9 +247,15 @@ fun KitchenSettingsDialog(
                             deviceProfile = deviceProfile,
                             liveFps = liveFps,
                             liveFrameMs = liveFrameMs,
+                            updateState = updateState,
+                            canPublishRelease = canPublishRelease,
+                            publishingRelease = publishingRelease,
                             onUpdate = onUpdate,
                             onApplyRecommended = onApplyRecommended,
-                            onResetDefaults = onResetDefaults
+                            onResetDefaults = onResetDefaults,
+                            onCheckForUpdates = onCheckForUpdates,
+                            onOpenUpdateDialog = onOpenUpdateDialog,
+                            onPublishReleaseToFirebase = onPublishReleaseToFirebase
                         )
                     }
 
@@ -611,9 +625,15 @@ private fun DeviceSettingsTab(
     deviceProfile: DevicePerformanceProfile,
     liveFps: Int,
     liveFrameMs: Float,
+    updateState: UpdateCheckState,
+    canPublishRelease: Boolean,
+    publishingRelease: Boolean,
     onUpdate: (GameSettings) -> Unit,
     onApplyRecommended: () -> Unit,
-    onResetDefaults: () -> Unit
+    onResetDefaults: () -> Unit,
+    onCheckForUpdates: () -> Unit,
+    onOpenUpdateDialog: () -> Unit,
+    onPublishReleaseToFirebase: () -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Surface(
@@ -649,6 +669,77 @@ private fun DeviceSettingsTab(
                     style = MaterialTheme.typography.labelSmall,
                     color = CocoaMuted
                 )
+            }
+        }
+
+        // App Auto-Updater Card (Firebase + GitHub Repo Base)
+        Surface(
+            color = WarmCreamBg,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.5.dp, CocoaOutline),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "App Updates (${BuildConfig.GITHUB_OWNER}/${BuildConfig.GITHUB_REPO})",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = EspressoInk
+                )
+                val statusLabel = when (updateState) {
+                    UpdateCheckState.Idle -> "Installed v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE}) • Tap Check"
+                    UpdateCheckState.Checking -> "Checking Firebase & GitHub Releases..."
+                    is UpdateCheckState.UpToDate -> "Up to date: v${updateState.latestVersionName} (${updateState.sourceLabel})"
+                    is UpdateCheckState.UpdateAvailable -> "Update available: ${updateState.info.releaseTag} (${updateState.info.source.label})"
+                    is UpdateCheckState.Error -> updateState.message
+                }
+                Text(
+                    text = statusLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (updateState is UpdateCheckState.UpdateAvailable) FlameTerracotta else CocoaMuted,
+                    fontWeight = if (updateState is UpdateCheckState.UpdateAvailable) FontWeight.Bold else FontWeight.Normal
+                )
+                SettingSwitchRow(
+                    title = "Auto-Check Updates on Launch",
+                    subtitle = "Checks Firebase & GitHub Releases for new APKs",
+                    checked = settings.autoCheckUpdates,
+                    tag = "settings_auto_update_switch",
+                    onCheckedChange = { onUpdate(settings.copy(autoCheckUpdates = it)) }
+                )
+                OvercookedTactileButton(
+                    text = if (updateState is UpdateCheckState.Checking) "Checking..." else "Check GitHub & Firebase",
+                    color = FlameTerracotta,
+                    height = 48.dp,
+                    enabled = updateState !is UpdateCheckState.Checking,
+                    tag = "settings_check_updates_button",
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = onCheckForUpdates
+                )
+                if (updateState is UpdateCheckState.UpdateAvailable) {
+                    OvercookedTactileButton(
+                        text = "View Update (${updateState.info.releaseTag})",
+                        color = BasilGreen,
+                        height = 48.dp,
+                        tag = "settings_open_update_button",
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = onOpenUpdateDialog
+                    )
+                }
+                if (canPublishRelease) {
+                    OvercookedTactileButton(
+                        text = if (publishingRelease) "Syncing to Firebase..." else "Sync GitHub Release to Firebase",
+                        color = SaffronGold,
+                        textColor = EspressoInk,
+                        height = 48.dp,
+                        enabled = !publishingRelease,
+                        tag = "settings_sync_firebase_update_button",
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = onPublishReleaseToFirebase
+                    )
+                }
             }
         }
 
