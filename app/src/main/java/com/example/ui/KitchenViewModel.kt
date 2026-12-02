@@ -967,6 +967,16 @@ class KitchenViewModel(
             )
         }
 
+        if (!isHost) {
+            viewModelScope.launch {
+                remoteGameState.collect { state ->
+                    if (state != null && currentSimulation?.isHostAuthoritative == false) {
+                        currentSimulation?.applyRemoteGameState(state)
+                    }
+                }
+            }
+        }
+
         netSyncJob?.cancel()
         netSyncJob = viewModelScope.launch {
             var hostSnapCounter = 0
@@ -980,13 +990,34 @@ class KitchenViewModel(
                     realNetworkAdapter.broadcastUnreliableToClients(snap.toJson())
 
                     hostSnapCounter++
+                    // Publish authoritative game state to Firestore every ~500ms as reliable sync fallback
+                    if (hostSnapCounter % 10 == 0) {
+                        repository.publishGameState(
+                            roomCode = r.roomCode,
+                            matchPhase = if (s.shiftEnded) "results" else "playing",
+                            worldIndex = r.worldIndex.toInt(),
+                            levelIndex = r.levelIndex.toInt(),
+                            tick = s.tickCount,
+                            remainingSec = s.remainingSec.toInt(),
+                            score = s.score,
+                            combo = s.combo,
+                            ordersServed = s.ordersServed,
+                            ordersFailed = s.ordersFailed,
+                            orders = s.exportOrdersPayload(),
+                            stations = s.exportStationsPayload(),
+                            processedSeqs = s.exportProcessedSeqs(),
+                            chefItems = s.exportChefItems(),
+                            memberUids = r.memberUids
+                        )
+                    }
+
                     // Heartbeat to Firebase every ~10s to keep room valid & prevent ghost servers
                     if (hostSnapCounter % 200 == 0) {
                         repository.sendHeartbeat(r.roomCode)
                     }
                     delay(50)
                 } else {
-                    // Client transmits input updates at ~30Hz (every ~33ms)
+                    // Client transmits input updates at ~30Hz (every ~33ms) and updates player state in Firestore
                     val local = s.getLocalChef()
                     if (local != null) {
                         localActionSeq++
@@ -1000,6 +1031,20 @@ class KitchenViewModel(
                             facingYaw = local.facingYaw
                         )
                         realNetworkAdapter.sendUnreliableToHost(input.toJson())
+
+                        repository.updatePlayerState(
+                            roomCode = r.roomCode,
+                            posX = local.x.toDouble(),
+                            posZ = local.z.toDouble(),
+                            facingYaw = local.facingYaw.toDouble(),
+                            holdingItem = local.holdingItem?.encode() ?: "",
+                            dashing = local.dashing,
+                            chopping = local.chopping,
+                            actionSeq = localActionSeq,
+                            actionType = lastActionType,
+                            memberUids = r.memberUids
+                        )
+                        lastActionType = ""
                     }
                     delay(33)
                 }
