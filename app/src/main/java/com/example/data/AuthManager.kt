@@ -14,6 +14,7 @@ import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Companion.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
@@ -24,9 +25,52 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+
+fun isFirebaseConfigured(context: Context): Boolean {
+    val appCtx = context.applicationContext ?: context
+    val initialized = try {
+        FirebaseApp.getApps(appCtx).isNotEmpty()
+    } catch (_: Exception) {
+        false
+    }
+    if (!initialized) return false
+    val clientId = try {
+        appCtx.getString(R.string.default_web_client_id)
+    } catch (_: Exception) {
+        ""
+    }
+    if (clientId.isBlank() || clientId == "placeholder-web-client-id") return false
+    val appIdRes = appCtx.resources.getIdentifier("google_app_id", "string", appCtx.packageName)
+    if (appIdRes == 0) return false
+    val googleAppId = try {
+        appCtx.getString(appIdRes)
+    } catch (_: Exception) {
+        ""
+    }
+    return googleAppId.isNotBlank() && !googleAppId.contains("000000000000")
+}
+
+fun safeCurrentFirebaseUser(context: Context): FirebaseUser? {
+    if (!isFirebaseConfigured(context)) return null
+    return try {
+        Firebase.auth.currentUser
+    } catch (_: Exception) {
+        null
+    }
+}
+
+fun safeAuthStateFlow(context: Context): Flow<FirebaseUser?> {
+    if (!isFirebaseConfigured(context)) return flowOf(null)
+    return try {
+        Firebase.auth.authStateFlow()
+    } catch (_: Exception) {
+        flowOf(null)
+    }
+}
 
 fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
     val listener = FirebaseAuth.AuthStateListener { auth ->
@@ -43,7 +87,11 @@ fun attemptAutoSignIn(
     onUnauthenticated: () -> Unit,
     scope: CoroutineScope
 ) {
-    if (Firebase.auth.currentUser != null) {
+    if (!isFirebaseConfigured(context)) {
+        onUnauthenticated()
+        return
+    }
+    if (safeCurrentFirebaseUser(context) != null) {
         onAuthSuccess()
         return
     }
@@ -87,6 +135,10 @@ fun onGoogleSignInClicked(
     scope: CoroutineScope,
     onAuthCancelled: () -> Unit = {}
 ) {
+    if (!isFirebaseConfigured(context)) {
+        onAuthError("Firebase is not configured in this APK. Add GOOGLE_SERVICES_JSON_BASE64 in GitHub Secrets for Google Sign-In & Co-Op, or tap Play Solo Offline.")
+        return
+    }
     val clientId = try {
         context.getString(R.string.default_web_client_id)
     } catch (_: Exception) {
@@ -123,6 +175,7 @@ fun onGoogleSignInClicked(
 fun signOut(
     credentialManager: CredentialManager,
     scope: CoroutineScope,
+    context: Context? = null,
     onSignOutComplete: () -> Unit = {}
 ) {
     scope.launch {
@@ -132,7 +185,9 @@ fun signOut(
             } catch (e: Exception) {
                 Log.w("Auth", "Failed to clear credential state: ${e.message}")
             } finally {
-                Firebase.auth.signOut()
+                if (context == null || isFirebaseConfigured(context)) {
+                    runCatching { Firebase.auth.signOut() }
+                }
                 onSignOutComplete()
             }
         }

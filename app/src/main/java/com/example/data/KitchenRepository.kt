@@ -24,22 +24,38 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 import kotlin.random.Random
 
 class KitchenRepository(
-    private val db: FirebaseFirestore,
-    private val auth: FirebaseAuth = Firebase.auth
+    private val db: FirebaseFirestore?,
+    private val auth: FirebaseAuth?,
+    private val offlineStore: LocalOfflineStore? = null
 ) {
-    constructor(context: Context) : this(
-        FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
-        )
+    constructor(db: FirebaseFirestore, auth: FirebaseAuth = Firebase.auth) : this(
+        db = db,
+        auth = auth,
+        offlineStore = null
     )
 
+    constructor(context: Context) : this(
+        db = if (isFirebaseConfigured(context)) {
+            FirebaseFirestore.getInstance(
+                context.applicationContext.getString(R.string.firestore_database_id)
+            )
+        } else null,
+        auth = if (isFirebaseConfigured(context)) Firebase.auth else null,
+        offlineStore = if (isFirebaseConfigured(context)) null else LocalOfflineStore(context)
+    )
+
+    private fun requireDb(): FirebaseFirestore {
+        return db ?: throw IllegalStateException("Firebase Firestore is not configured in this build.")
+    }
+
     private fun requireUserId(): String {
-        return auth.currentUser?.uid?.takeIf { it.isNotBlank() }
+        return auth?.currentUser?.uid?.takeIf { it.isNotBlank() }
             ?: throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
     }
 
@@ -50,7 +66,7 @@ class KitchenRepository(
                 .firstOrNull()
             if (firestoreError == null && error is CancellationException) throw error
             val exceptionToLog = firestoreError ?: (error as? Exception)
-            if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+            if (exceptionToLog != null && auth?.currentUser?.uid == uid) {
                 handleFirestoreError(exceptionToLog, op, path)
             }
             throw error
@@ -61,10 +77,15 @@ class KitchenRepository(
     // ------------------------------------------------------------------------
 
     suspend fun ensureUserProfile(defaultName: String): Result<UserProfile> {
+        val local = offlineStore
+        val firestore = db
+        if (local != null || firestore == null) {
+            return Result.success((local ?: throw IllegalStateException("Offline store missing")).ensureUserProfile(defaultName))
+        }
         var path = "users"
         return try {
             val uid = requireUserId()
-            val docRef = db.collection("users").document(uid)
+            val docRef = firestore.collection("users").document(uid)
             path = docRef.path
             val snap = docRef.get().await()
             if (snap.exists()) {
@@ -123,28 +144,42 @@ class KitchenRepository(
         }
     }
 
-    fun observeUserProfile(uid: String): Flow<UserProfile?> = flow {
-        val authedUid = requireUserId()
-        check(authedUid == uid)
-        val path = "users/$uid"
-        emitAll(
-            db.collection("users").document(uid)
-                .snapshots()
-                .map { it.toObject(UserProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
-                .logFirestoreErrors(uid, OperationType.GET, path)
-        )
+    fun observeUserProfile(uid: String): Flow<UserProfile?> {
+        val local = offlineStore
+        val firestore = db
+        if (local != null || firestore == null) {
+            return local?.observeUserProfile() ?: flowOf(null)
+        }
+        return flow {
+            val authedUid = requireUserId()
+            check(authedUid == uid)
+            val path = "users/$uid"
+            emitAll(
+                firestore.collection("users").document(uid)
+                    .snapshots()
+                    .map { it.toObject(UserProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+                    .logFirestoreErrors(uid, OperationType.GET, path)
+            )
+        }
     }
 
-    fun observeLevelProgress(uid: String): Flow<List<LevelProgress>> = flow {
-        val authedUid = requireUserId()
-        check(authedUid == uid)
-        val path = "users/$uid/progress"
-        emitAll(
-            db.collection("users").document(uid).collection("progress")
-                .snapshots()
-                .map { it.toObjects(LevelProgress::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
-                .logFirestoreErrors(uid, OperationType.LIST, path)
-        )
+    fun observeLevelProgress(uid: String): Flow<List<LevelProgress>> {
+        val local = offlineStore
+        val firestore = db
+        if (local != null || firestore == null) {
+            return local?.observeLevelProgress() ?: flowOf(emptyList())
+        }
+        return flow {
+            val authedUid = requireUserId()
+            check(authedUid == uid)
+            val path = "users/$uid/progress"
+            emitAll(
+                firestore.collection("users").document(uid).collection("progress")
+                    .snapshots()
+                    .map { it.toObjects(LevelProgress::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+                    .logFirestoreErrors(uid, OperationType.LIST, path)
+            )
+        }
     }
 
     suspend fun equipCosmetics(
@@ -153,6 +188,12 @@ class KitchenRepository(
         trailId: String,
         displayName: String
     ): Result<Unit> {
+        val local = offlineStore
+        val firestore = db
+        if (local != null || firestore == null) {
+            local?.equipCosmetics(skinId, outfitId, trailId, displayName)
+            return Result.success(Unit)
+        }
         var path = "users"
         return try {
             val uid = requireUserId()
@@ -160,7 +201,7 @@ class KitchenRepository(
             val cleanOutfit = outfitId.trim().take(30).ifBlank { "classic_apron" }
             val cleanTrail = trailId.trim().take(30).ifBlank { "trail_flour" }
             val cleanName = displayName.trim().take(40).ifBlank { "Chef" }
-            val docRef = db.collection("users").document(uid)
+            val docRef = firestore.collection("users").document(uid)
             path = docRef.path
             docRef.update(
                 mapOf(
@@ -186,6 +227,11 @@ class KitchenRepository(
         gemCost: Int,
         currentProfile: UserProfile
     ): Result<Unit> {
+        val local = offlineStore
+        val firestore = db
+        if (local != null || firestore == null) {
+            return local?.purchaseCosmetic(cosmeticId, coinCost, gemCost) ?: Result.failure(IllegalStateException("Offline store missing"))
+        }
         if (cosmeticId in currentProfile.unlockedCosmetics) return Result.success(Unit)
         if (currentProfile.coins < coinCost || currentProfile.gems < gemCost) {
             return Result.failure(IllegalStateException("Not enough Coins or Gems!"))
@@ -193,7 +239,7 @@ class KitchenRepository(
         var path = "users"
         return try {
             val uid = requireUserId()
-            val docRef = db.collection("users").document(uid)
+            val docRef = firestore.collection("users").document(uid)
             path = docRef.path
             val updatedUnlocked = (currentProfile.unlockedCosmetics + cosmeticId).distinct().take(64)
             val updates = mutableMapOf<String, Any>(
@@ -218,13 +264,18 @@ class KitchenRepository(
         rewardGems: Int,
         currentProfile: UserProfile
     ): Result<Unit> {
+        val local = offlineStore
+        val firestore = db
+        if (local != null || firestore == null) {
+            return local?.claimDailyChallenge(challengeId, rewardCoins, rewardGems) ?: Result.failure(IllegalStateException("Offline store missing"))
+        }
         if (challengeId in currentProfile.dailyClaimedIds) {
             return Result.failure(IllegalStateException("Reward already claimed!"))
         }
         var path = "users"
         return try {
             val uid = requireUserId()
-            val docRef = db.collection("users").document(uid)
+            val docRef = firestore.collection("users").document(uid)
             path = docRef.path
             val updatedClaimed = (currentProfile.dailyClaimedIds + challengeId).distinct().take(24)
             docRef.update(
@@ -251,6 +302,13 @@ class KitchenRepository(
         ordersServed: Int,
         isOnlineCoop: Boolean
     ): Result<ShiftRewardSummary> {
+        val local = offlineStore
+        val firestore = db
+        if (local != null || firestore == null) {
+            val summary = local?.recordShiftResult(levelId, score, stars, ordersServed)
+                ?: return Result.failure(IllegalStateException("Offline store missing"))
+            return Result.success(summary)
+        }
         var path = "users"
         return try {
             val uid = requireUserId()
@@ -258,7 +316,7 @@ class KitchenRepository(
             val safeScore = score.coerceAtLeast(0).toLong()
             val safeOrders = ordersServed.coerceAtLeast(0).toLong()
 
-            val progRef = db.collection("users").document(uid).collection("progress").document(levelId)
+            val progRef = firestore.collection("users").document(uid).collection("progress").document(levelId)
             path = progRef.path
             val existingProg = progRef.get().await()
                 .toObject(LevelProgress::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
@@ -300,7 +358,7 @@ class KitchenRepository(
                 isOnlineCoop = isOnlineCoop
             )
 
-            val userRef = db.collection("users").document(uid)
+            val userRef = requireDb().collection("users").document(uid)
             path = userRef.path
             userRef.update(
                 mapOf(
@@ -328,90 +386,108 @@ class KitchenRepository(
     // MULTIPLAYER HOST & JOIN ROOMS
     // ------------------------------------------------------------------------
 
-    fun observePublicWaitingRooms(uid: String): Flow<List<MultiplayerRoom>> = flow {
-        val authedUid = requireUserId()
-        check(authedUid == uid)
-        val path = "rooms"
-        emitAll(
-            db.collection("rooms")
-                .whereEqualTo("publicRoom", true)
-                .whereEqualTo("status", "waiting")
-                .snapshots()
-                .map { snap ->
-                    snap.toObjects(MultiplayerRoom::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                        .sortedByDescending { it.createdAt?.seconds ?: 0L }
-                }
-                .logFirestoreErrors(uid, OperationType.LIST, path)
-        )
+    fun observePublicWaitingRooms(uid: String): Flow<List<MultiplayerRoom>> {
+        val firestore = db ?: return flowOf(emptyList())
+        return flow {
+            val authedUid = requireUserId()
+            check(authedUid == uid)
+            val path = "rooms"
+            emitAll(
+                firestore.collection("rooms")
+                    .whereEqualTo("publicRoom", true)
+                    .whereEqualTo("status", "waiting")
+                    .snapshots()
+                    .map { snap ->
+                        snap.toObjects(MultiplayerRoom::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                            .sortedByDescending { it.createdAt?.seconds ?: 0L }
+                    }
+                    .logFirestoreErrors(uid, OperationType.LIST, path)
+            )
+        }
     }
 
-    fun observeRoom(roomCode: String): Flow<MultiplayerRoom?> = flow {
-        val uid = requireUserId()
-        val path = "rooms/$roomCode"
-        emitAll(
-            db.collection("rooms").document(roomCode)
-                .snapshots()
-                .map { it.toObject(MultiplayerRoom::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
-                .logFirestoreErrors(uid, OperationType.GET, path)
-        )
+    fun observeRoom(roomCode: String): Flow<MultiplayerRoom?> {
+        val firestore = db ?: return flowOf(null)
+        return flow {
+            val uid = requireUserId()
+            val path = "rooms/$roomCode"
+            emitAll(
+                firestore.collection("rooms").document(roomCode)
+                    .snapshots()
+                    .map { it.toObject(MultiplayerRoom::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+                    .logFirestoreErrors(uid, OperationType.GET, path)
+            )
+        }
     }
 
-    fun observeRoomPlayers(roomCode: String, uid: String): Flow<List<RoomPlayer>> = flow {
-        val authedUid = requireUserId()
-        check(authedUid == uid)
-        val path = "rooms/$roomCode/players"
-        emitAll(
-            db.collection("rooms").document(roomCode).collection("players")
-                .whereArrayContains("memberUids", uid)
-                .snapshots()
-                .map { snap ->
-                    snap.toObjects(RoomPlayer::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                        .sortedBy { it.colorIndex }
-                }
-                .logFirestoreErrors(uid, OperationType.LIST, path)
-        )
+    fun observeRoomPlayers(roomCode: String, uid: String): Flow<List<RoomPlayer>> {
+        val firestore = db ?: return flowOf(emptyList())
+        return flow {
+            val authedUid = requireUserId()
+            check(authedUid == uid)
+            val path = "rooms/$roomCode/players"
+            emitAll(
+                firestore.collection("rooms").document(roomCode).collection("players")
+                    .whereArrayContains("memberUids", uid)
+                    .snapshots()
+                    .map { snap ->
+                        snap.toObjects(RoomPlayer::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                            .sortedBy { it.colorIndex }
+                    }
+                    .logFirestoreErrors(uid, OperationType.LIST, path)
+            )
+        }
     }
 
-    fun observeChatMessages(roomCode: String, uid: String): Flow<List<ChatMessage>> = flow {
-        val authedUid = requireUserId()
-        check(authedUid == uid)
-        val path = "rooms/$roomCode/messages"
-        emitAll(
-            db.collection("rooms").document(roomCode).collection("messages")
-                .whereArrayContains("memberUids", uid)
-                .snapshots()
-                .map { snap ->
-                    snap.toObjects(ChatMessage::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                        .sortedBy { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
-                }
-                .logFirestoreErrors(uid, OperationType.LIST, path)
-        )
+    fun observeChatMessages(roomCode: String, uid: String): Flow<List<ChatMessage>> {
+        val firestore = db ?: return flowOf(emptyList())
+        return flow {
+            val authedUid = requireUserId()
+            check(authedUid == uid)
+            val path = "rooms/$roomCode/messages"
+            emitAll(
+                firestore.collection("rooms").document(roomCode).collection("messages")
+                    .whereArrayContains("memberUids", uid)
+                    .snapshots()
+                    .map { snap ->
+                        snap.toObjects(ChatMessage::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                            .sortedBy { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
+                    }
+                    .logFirestoreErrors(uid, OperationType.LIST, path)
+            )
+        }
     }
 
-    fun observeVoicePackets(roomCode: String, uid: String): Flow<List<VoicePacket>> = flow {
-        val authedUid = requireUserId()
-        check(authedUid == uid)
-        val path = "rooms/$roomCode/voice"
-        emitAll(
-            db.collection("rooms").document(roomCode).collection("voice")
-                .whereArrayContains("memberUids", uid)
-                .snapshots()
-                .map { snap ->
-                    snap.toObjects(VoicePacket::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                }
-                .logFirestoreErrors(uid, OperationType.LIST, path)
-        )
+    fun observeVoicePackets(roomCode: String, uid: String): Flow<List<VoicePacket>> {
+        val firestore = db ?: return flowOf(emptyList())
+        return flow {
+            val authedUid = requireUserId()
+            check(authedUid == uid)
+            val path = "rooms/$roomCode/voice"
+            emitAll(
+                firestore.collection("rooms").document(roomCode).collection("voice")
+                    .whereArrayContains("memberUids", uid)
+                    .snapshots()
+                    .map { snap ->
+                        snap.toObjects(VoicePacket::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    }
+                    .logFirestoreErrors(uid, OperationType.LIST, path)
+            )
+        }
     }
 
-    fun observeRoomGameState(roomCode: String): Flow<RoomGameState?> = flow {
-        val uid = requireUserId()
-        val path = "rooms/$roomCode/gameState/current"
-        emitAll(
-            db.collection("rooms").document(roomCode).collection("gameState").document("current")
-                .snapshots()
-                .map { it.toObject(RoomGameState::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
-                .logFirestoreErrors(uid, OperationType.GET, path)
-        )
+    fun observeRoomGameState(roomCode: String): Flow<RoomGameState?> {
+        val firestore = db ?: return flowOf(null)
+        return flow {
+            val uid = requireUserId()
+            val path = "rooms/$roomCode/gameState/current"
+            emitAll(
+                firestore.collection("rooms").document(roomCode).collection("gameState").document("current")
+                    .snapshots()
+                    .map { it.toObject(RoomGameState::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+                    .logFirestoreErrors(uid, OperationType.GET, path)
+            )
+        }
     }
 
     suspend fun hostRoom(
@@ -426,9 +502,10 @@ class KitchenRepository(
     ): Result<String> {
         var path = "rooms"
         return try {
+            val firestore = requireDb()
             val uid = requireUserId()
             val code = generateRoomCode()
-            val roomRef = db.collection("rooms").document(code)
+            val roomRef = firestore.collection("rooms").document(code)
             path = roomRef.path
 
             val safeRoomName = roomName.trim().take(50).ifBlank { "Chef's Kitchen" }
@@ -461,7 +538,7 @@ class KitchenRepository(
             ).await()
 
             path = "${roomRef.path}/players/$uid"
-            val batch = db.batch()
+            val batch = requireDb().batch()
             batch.set(
                 roomRef.collection("players").document(uid),
                 mapOf(
@@ -510,8 +587,9 @@ class KitchenRepository(
         }
         var path = "rooms/$code"
         return try {
+            val firestore = requireDb()
             val uid = requireUserId()
-            val roomRef = db.collection("rooms").document(code)
+            val roomRef = firestore.collection("rooms").document(code)
             val snap = roomRef.get().await()
             val room = snap.toObject(MultiplayerRoom::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                 ?: return Result.failure(IllegalStateException("Kitchen room '$code' not found."))
@@ -594,9 +672,10 @@ class KitchenRepository(
     suspend fun syncPlayerMembership(roomCode: String, memberUids: List<String>): Result<Unit> {
         var path = "rooms/$roomCode/players"
         return try {
+            val firestore = requireDb()
             val uid = requireUserId()
             if (uid !in memberUids) return Result.success(Unit)
-            val playerRef = db.collection("rooms").document(roomCode).collection("players").document(uid)
+            val playerRef = firestore.collection("rooms").document(roomCode).collection("players").document(uid)
             path = playerRef.path
             playerRef.update(
                 mapOf(
@@ -622,6 +701,7 @@ class KitchenRepository(
     ): Result<Unit> {
         var path = "rooms/$roomCode"
         return try {
+            val firestore = requireDb()
             requireUserId()
             val updates = mutableMapOf<String, Any>(
                 "worldIndex" to worldIndex.coerceIn(0, 5).toLong(),
@@ -629,10 +709,10 @@ class KitchenRepository(
                 "updatedAt" to FieldValue.serverTimestamp()
             )
             if (status != null) updates["status"] = status
-            db.collection("rooms").document(roomCode).update(updates).await()
+            firestore.collection("rooms").document(roomCode).update(updates).await()
 
             if (memberUids != null) {
-                val gsRef = db.collection("rooms").document(roomCode).collection("gameState").document("current")
+                val gsRef = firestore.collection("rooms").document(roomCode).collection("gameState").document("current")
                 path = gsRef.path
                 gsRef.update(
                     mapOf(
@@ -655,8 +735,9 @@ class KitchenRepository(
     suspend fun toggleReady(roomCode: String, ready: Boolean, memberUids: List<String>): Result<Unit> {
         var path = "rooms/$roomCode/players"
         return try {
+            val firestore = requireDb()
             val uid = requireUserId()
-            val docRef = db.collection("rooms").document(roomCode).collection("players").document(uid)
+            val docRef = firestore.collection("rooms").document(roomCode).collection("players").document(uid)
             path = docRef.path
             docRef.update(
                 mapOf(
@@ -677,8 +758,9 @@ class KitchenRepository(
     suspend fun leaveOrCloseRoom(room: MultiplayerRoom): Result<Unit> {
         var path = "rooms/${room.roomCode}"
         return try {
+            val firestore = requireDb()
             val uid = requireUserId()
-            val roomRef = db.collection("rooms").document(room.roomCode)
+            val roomRef = firestore.collection("rooms").document(room.roomCode)
             if (room.hostId == uid) {
                 if (room.status != "finished") {
                     roomRef.update(
@@ -724,8 +806,9 @@ class KitchenRepository(
         if (cleanText.isEmpty()) return Result.success(Unit)
         var path = "rooms/$roomCode/messages"
         return try {
+            val firestore = requireDb()
             val uid = requireUserId()
-            val msgRef = db.collection("rooms").document(roomCode).collection("messages").document()
+            val msgRef = firestore.collection("rooms").document(roomCode).collection("messages").document()
             path = msgRef.path
             msgRef.set(
                 mapOf(
@@ -757,8 +840,9 @@ class KitchenRepository(
     ): Result<Unit> {
         var path = "rooms/$roomCode/voice"
         return try {
+            val firestore = requireDb()
             val uid = requireUserId()
-            val voiceRef = db.collection("rooms").document(roomCode).collection("voice").document(uid)
+            val voiceRef = firestore.collection("rooms").document(roomCode).collection("voice").document(uid)
             path = voiceRef.path
             val safeData = audioData.take(12000)
             val safeLevel = audioLevel.coerceIn(0.0, 1.0)
@@ -813,8 +897,9 @@ class KitchenRepository(
     ): Result<Unit> {
         var path = "rooms/$roomCode/players"
         return try {
+            val firestore = requireDb()
             val uid = requireUserId()
-            val docRef = db.collection("rooms").document(roomCode).collection("players").document(uid)
+            val docRef = firestore.collection("rooms").document(roomCode).collection("players").document(uid)
             path = docRef.path
             docRef.update(
                 mapOf(
@@ -858,8 +943,9 @@ class KitchenRepository(
     ): Result<Unit> {
         var path = "rooms/$roomCode/gameState/current"
         return try {
+            val firestore = requireDb()
             requireUserId()
-            val docRef = db.collection("rooms").document(roomCode).collection("gameState").document("current")
+            val docRef = firestore.collection("rooms").document(roomCode).collection("gameState").document("current")
             docRef.update(
                 mapOf(
                     "matchPhase" to matchPhase,

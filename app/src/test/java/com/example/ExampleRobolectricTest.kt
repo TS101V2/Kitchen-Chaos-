@@ -12,14 +12,23 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.GameSettings
+import com.example.data.KitchenRepository
+import com.example.data.LocalOfflineStore
 import com.example.data.SettingsPreferences
+import com.example.data.isFirebaseConfigured
+import com.example.data.safeAuthStateFlow
+import com.example.data.safeCurrentFirebaseUser
+import com.example.ui.AuthScreen
 import com.example.ui.KitchenChaosLogoBadge
 import com.example.ui.KitchenSettingsDialog
 import com.example.ui.OvercookedTactileButton
 import com.example.ui.theme.BasilGreen
 import com.example.ui.theme.KitchenChaosTheme
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -118,6 +127,50 @@ class ExampleRobolectricTest {
     composeTestRule.onNodeWithText("CO-OP CULINARY PARTY").assertIsDisplayed()
     composeTestRule.onNodeWithTag("test_start_btn").performClick()
     assertTrue(clicked)
+  }
+
+  @Test
+  fun `unconfigured firebase guards never crash and offline repository persists progress`() = runBlocking {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    if (!isFirebaseConfigured(context)) {
+      assertNull(safeCurrentFirebaseUser(context))
+      assertNull(safeAuthStateFlow(context).first())
+    }
+
+    val offlineRepo = KitchenRepository(
+      db = null,
+      auth = null,
+      offlineStore = LocalOfflineStore(context)
+    )
+    val profile = offlineRepo.ensureUserProfile("CI Tester").getOrThrow()
+    assertEquals("CI Tester", profile.displayName)
+
+    val reward = offlineRepo.recordShiftResult(
+      levelId = "w1_l1",
+      score = 420,
+      stars = 3,
+      ordersServed = 5,
+      isOnlineCoop = false
+    ).getOrThrow()
+    assertTrue(reward.coinsEarned > 0)
+    assertEquals(3L, offlineRepo.observeLevelProgress(LocalOfflineStore.OFFLINE_UID).first().first().stars)
+  }
+
+  @Test
+  fun `auth screen exposes play solo offline button when firebase is unconfigured`() {
+    var offlineStarted = false
+    composeTestRule.setContent {
+      KitchenChaosTheme {
+        AuthScreen(
+          firebaseReady = false,
+          onAuthSuccess = {},
+          onPlayOffline = { offlineStarted = true }
+        )
+      }
+    }
+
+    composeTestRule.onNodeWithTag("offline_solo_button").assertIsDisplayed().performClick()
+    assertTrue(offlineStarted)
   }
 }
 

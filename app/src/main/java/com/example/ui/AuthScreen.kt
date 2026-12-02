@@ -56,10 +56,16 @@ import com.example.ui.theme.SaffronGold
 import com.example.ui.theme.WarmCreamBg
 
 @Composable
-fun AuthScreen(onAuthSuccess: () -> Unit) {
+fun AuthScreen(
+    firebaseReady: Boolean = true,
+    onAuthSuccess: () -> Unit,
+    onPlayOffline: (() -> Unit)? = null
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val credentialManager = remember { CredentialManager.create(context) }
+    val credentialManager = remember(context) {
+        runCatching { CredentialManager.create(context) }.getOrNull()
+    }
     var isLoading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
@@ -132,7 +138,11 @@ fun AuthScreen(onAuthSuccess: () -> Unit) {
                             color = EspressoInk
                         )
                         Text(
-                            text = stringResource(R.string.sign_in_description),
+                            text = if (firebaseReady) {
+                                stringResource(R.string.sign_in_description)
+                            } else {
+                                "Play all 24 3D solo kitchens offline! To enable Google Sign-In & online co-op, add GOOGLE_SERVICES_JSON_BASE64 in GitHub Secrets."
+                            },
                             style = MaterialTheme.typography.bodyMedium,
                             color = CocoaMuted
                         )
@@ -165,43 +175,61 @@ fun AuthScreen(onAuthSuccess: () -> Unit) {
                         }
                     }
 
-                    OvercookedTactileButton(
-                        text = if (isLoading) "Signing in..." else stringResource(R.string.sign_in_google_cta),
-                        color = FlameTerracotta,
-                        enabled = !isLoading,
-                        height = 52.dp,
-                        tag = "google_sign_in_button",
-                        modifier = Modifier.fillMaxWidth(),
-                        leadingContent = if (isLoading) {
-                            {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(20.dp),
-                                    color = Color.White,
-                                    strokeWidth = 2.dp
-                                )
-                            }
-                        } else null,
-                        onClick = {
-                            errorMessage = null
-                            isLoading = true
-                            onGoogleSignInClicked(
-                                context = context,
-                                credentialManager = credentialManager,
-                                onAuthSuccess = {
-                                    isLoading = false
-                                    onAuthSuccess()
-                                },
-                                onAuthError = { msg ->
-                                    isLoading = false
-                                    errorMessage = msg
-                                },
-                                scope = scope,
-                                onAuthCancelled = {
-                                    isLoading = false
-                                }
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (!firebaseReady && onPlayOffline != null) {
+                            OvercookedTactileButton(
+                                text = "Play Solo Offline",
+                                color = BasilGreen,
+                                height = 50.dp,
+                                tag = "offline_solo_button",
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = onPlayOffline
                             )
                         }
-                    )
+                        OvercookedTactileButton(
+                            text = if (isLoading) "Signing in..." else stringResource(R.string.sign_in_google_cta),
+                            color = if (firebaseReady) FlameTerracotta else SaffronGold,
+                            textColor = if (firebaseReady) Color.White else EspressoInk,
+                            enabled = !isLoading,
+                            height = if (firebaseReady) 52.dp else 44.dp,
+                            tag = "google_sign_in_button",
+                            modifier = Modifier.fillMaxWidth(),
+                            leadingContent = if (isLoading) {
+                                {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(20.dp),
+                                        color = Color.White,
+                                        strokeWidth = 2.dp
+                                    )
+                                }
+                            } else null,
+                            onClick = {
+                                val cm = credentialManager
+                                if (cm == null) {
+                                    errorMessage = "Credential Manager unavailable on this device."
+                                    return@OvercookedTactileButton
+                                }
+                                errorMessage = null
+                                isLoading = true
+                                onGoogleSignInClicked(
+                                    context = context,
+                                    credentialManager = cm,
+                                    onAuthSuccess = {
+                                        isLoading = false
+                                        onAuthSuccess()
+                                    },
+                                    onAuthError = { msg ->
+                                        isLoading = false
+                                        errorMessage = msg
+                                    },
+                                    scope = scope,
+                                    onAuthCancelled = {
+                                        isLoading = false
+                                    }
+                                )
+                            }
+                        )
+                    }
                 }
             }
         }

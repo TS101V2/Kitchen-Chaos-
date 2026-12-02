@@ -15,6 +15,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.credentials.CredentialManager
@@ -24,9 +25,12 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.data.KitchenRepository
+import com.example.data.LocalOfflineStore
 import com.example.data.SettingsPreferences
 import com.example.data.attemptAutoSignIn
-import com.example.data.authStateFlow
+import com.example.data.isFirebaseConfigured
+import com.example.data.safeAuthStateFlow
+import com.example.data.safeCurrentFirebaseUser
 import com.example.data.signOut
 import com.example.ui.AppScreen
 import com.example.ui.AuthScreen
@@ -38,18 +42,18 @@ import com.example.ui.MainMenuScreen
 import com.example.ui.MultiplayerHubScreen
 import com.example.ui.WardrobeScreen
 import com.example.ui.theme.KitchenChaosTheme
-import com.google.firebase.Firebase
-import com.google.firebase.auth.auth
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        val controller = WindowInsetsControllerCompat(window, window.decorView)
-        controller.systemBarsBehavior =
-            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        controller.hide(WindowInsetsCompat.Type.systemBars())
+        runCatching {
+            WindowCompat.setDecorFitsSystemWindows(window, false)
+            val controller = WindowInsetsControllerCompat(window, window.decorView)
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        }
         setContent {
             KitchenChaosTheme {
                 AppContent()
@@ -60,10 +64,12 @@ class MainActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
-            val controller = WindowInsetsControllerCompat(window, window.decorView)
-            controller.systemBarsBehavior =
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            controller.hide(WindowInsetsCompat.Type.systemBars())
+            runCatching {
+                val controller = WindowInsetsControllerCompat(window, window.decorView)
+                controller.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsetsCompat.Type.systemBars())
+            }
         }
     }
 }
@@ -72,18 +78,24 @@ class MainActivity : ComponentActivity() {
 fun AppContent() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val credentialManager = remember { CredentialManager.create(context) }
-    val currentUser by Firebase.auth.authStateFlow()
-        .collectAsStateWithLifecycle(initialValue = Firebase.auth.currentUser)
+    val firebaseReady = remember(context) { isFirebaseConfigured(context) }
+    val credentialManager = remember(context) {
+        runCatching { CredentialManager.create(context) }.getOrNull()
+    }
+    val authFlow = remember(context, firebaseReady) { safeAuthStateFlow(context) }
+    val currentUser by authFlow
+        .collectAsStateWithLifecycle(initialValue = safeCurrentFirebaseUser(context))
 
     var autoSignInAttempted by remember { mutableStateOf(false) }
+    var offlineSoloSession by rememberSaveable { mutableStateOf(false) }
 
-    LaunchedEffect(Unit) {
-        if (!autoSignInAttempted && Firebase.auth.currentUser == null) {
+    LaunchedEffect(firebaseReady) {
+        val cm = credentialManager ?: return@LaunchedEffect
+        if (firebaseReady && !autoSignInAttempted && safeCurrentFirebaseUser(context) == null) {
             autoSignInAttempted = true
             attemptAutoSignIn(
                 context = context,
-                credentialManager = credentialManager,
+                credentialManager = cm,
                 onAuthSuccess = {},
                 onUnauthenticated = {},
                 scope = scope
@@ -92,11 +104,15 @@ fun AppContent() {
     }
 
     val user = currentUser
-    if (user == null) {
-        AuthScreen(onAuthSuccess = {})
+    if (user == null && !offlineSoloSession) {
+        AuthScreen(
+            firebaseReady = firebaseReady,
+            onAuthSuccess = {},
+            onPlayOffline = { offlineSoloSession = true }
+        )
     } else {
-        val uid = user.uid
-        val displayName = user.displayName ?: "Chef"
+        val uid = user?.uid ?: LocalOfflineStore.OFFLINE_UID
+        val displayName = user?.displayName ?: "Head Chef"
         key(uid) {
             val viewModel: KitchenViewModel = viewModel(
                 key = uid,
@@ -126,7 +142,11 @@ fun AppContent() {
                     viewModel = viewModel,
                     onSignOut = {
                         viewModel.voiceChat.release()
-                        signOut(credentialManager = credentialManager, scope = scope)
+                        offlineSoloSession = false
+                        val cm = credentialManager
+                        if (cm != null && firebaseReady) {
+                            signOut(credentialManager = cm, scope = scope, context = context)
+                        }
                     }
                 )
                 AppScreen.CAMPAIGN -> CampaignScreen(viewModel)

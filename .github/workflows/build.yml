@@ -68,10 +68,9 @@ jobs:
           GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > app/google-services.json
 
-      # ...or fall back to a placeholder so compilation succeeds without it.
-      # With the placeholder, Google Sign-In fails at runtime with a caught auth
-      # error (the app code handles that gracefully) instead of breaking the build.
-      - name: Add placeholder default_web_client_id
+      # ...or fall back to placeholders so compilation succeeds without it and
+      # FirebaseInitProvider does not crash on launch (the app cleanly enables Offline Solo Mode).
+      - name: Add placeholder Firebase resources
         if: ${{ env.GOOGLE_SERVICES_SET != 'true' }}
         run: |
           if [ -f app/google-services.json ]; then
@@ -83,6 +82,12 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
             <string name="default_web_client_id" translatable="false">placeholder-web-client-id</string>
+            <string name="google_app_id" translatable="false">1:000000000000:android:0000000000000000000000</string>
+            <string name="gcm_defaultSenderId" translatable="false">000000000000</string>
+            <string name="google_api_key" translatable="false">placeholder-api-key</string>
+            <string name="google_crash_reporting_api_key" translatable="false">placeholder-api-key</string>
+            <string name="project_id" translatable="false">kitchen-chaos-placeholder</string>
+            <string name="google_storage_bucket" translatable="false">kitchen-chaos-placeholder.appspot.com</string>
           </resources>
           EOF
 
