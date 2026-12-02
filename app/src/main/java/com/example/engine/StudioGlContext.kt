@@ -1,0 +1,391 @@
+package com.example.engine
+
+import android.opengl.GLES20
+import android.opengl.Matrix
+import com.example.model.ChefEntity
+import com.example.model.ChefOutfit
+import com.example.model.ChefSkin
+import com.example.model.HeldItem
+import javax.microedition.khronos.egl.EGLConfig
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.sin
+
+/**
+ * Shared OpenGL ES 2.0 studio shader pipeline, outline pass, and expressive 3D Chef character drawer
+ * reused across both the live Kitchen3DRenderer and the Wardrobe ChefPreviewRenderer.
+ */
+class StudioGlContext {
+    lateinit var meshes: MeshBundle
+        private set
+
+    private var program = 0
+    private var mvpHandle = 0
+    private var modelHandle = 0
+    private var posHandle = 0
+    private var normHandle = 0
+    private var colorHandle = 0
+    private var emissiveHandle = 0
+    private var bounceColorHandle = 0
+    private var specStrengthHandle = 0
+
+    private var outlineProgram = 0
+    private var outVpHandle = 0
+    private var outModelHandle = 0
+    private var outWidthHandle = 0
+    private var outColorHandle = 0
+    private var outPosHandle = 0
+    private var outNormHandle = 0
+
+    private var activeProgram = -1
+    private var currentCullMode = -1
+
+    val viewMatrix = FloatArray(16)
+    val projMatrix = FloatArray(16)
+    val vpMatrix = FloatArray(16)
+    private val modelMatrix = FloatArray(16)
+    private val mvpMatrix = FloatArray(16)
+
+    @Suppress("UNUSED_PARAMETER")
+    fun initGl(config: EGLConfig?) {
+        GLES20.glEnable(GLES20.GL_DEPTH_TEST)
+        GLES20.glFrontFace(GLES20.GL_CCW)
+        GLES20.glEnable(GLES20.GL_CULL_FACE)
+        GLES20.glCullFace(GLES20.GL_BACK)
+        currentCullMode = GLES20.GL_BACK
+        GLES20.glEnable(GLES20.GL_BLEND)
+        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+
+        meshes = MeshBundle()
+
+        val vShader = compileShader(GLES20.GL_VERTEX_SHADER, Kitchen3DPrimitives.VERTEX_SHADER)
+        val fShader = compileShader(GLES20.GL_FRAGMENT_SHADER, Kitchen3DPrimitives.FRAGMENT_SHADER)
+        program = GLES20.glCreateProgram().also {
+            GLES20.glAttachShader(it, vShader)
+            GLES20.glAttachShader(it, fShader)
+            GLES20.glLinkProgram(it)
+        }
+        mvpHandle = GLES20.glGetUniformLocation(program, "uMVPMatrix")
+        modelHandle = GLES20.glGetUniformLocation(program, "uModelMatrix")
+        posHandle = GLES20.glGetAttribLocation(program, "aPosition")
+        normHandle = GLES20.glGetAttribLocation(program, "aNormal")
+        colorHandle = GLES20.glGetUniformLocation(program, "uColor")
+        emissiveHandle = GLES20.glGetUniformLocation(program, "uEmissive")
+        bounceColorHandle = GLES20.glGetUniformLocation(program, "uBounceColor")
+        specStrengthHandle = GLES20.glGetUniformLocation(program, "uSpecStrength")
+
+        val ovShader = compileShader(GLES20.GL_VERTEX_SHADER, Kitchen3DPrimitives.OUTLINE_VERTEX_SHADER)
+        val ofShader = compileShader(GLES20.GL_FRAGMENT_SHADER, Kitchen3DPrimitives.OUTLINE_FRAGMENT_SHADER)
+        outlineProgram = GLES20.glCreateProgram().also {
+            GLES20.glAttachShader(it, ovShader)
+            GLES20.glAttachShader(it, ofShader)
+            GLES20.glLinkProgram(it)
+        }
+        outVpHandle = GLES20.glGetUniformLocation(outlineProgram, "uVPMatrix")
+        outModelHandle = GLES20.glGetUniformLocation(outlineProgram, "uModelMatrix")
+        outWidthHandle = GLES20.glGetUniformLocation(outlineProgram, "uOutlineWidth")
+        outColorHandle = GLES20.glGetUniformLocation(outlineProgram, "uOutlineColor")
+        outPosHandle = GLES20.glGetAttribLocation(outlineProgram, "aPosition")
+        outNormHandle = GLES20.glGetAttribLocation(outlineProgram, "aNormal")
+
+        activeProgram = -1
+    }
+
+    fun setPerspective(width: Int, height: Int, fov: Float, near: Float = 0.5f, far: Float = 70f) {
+        GLES20.glViewport(0, 0, width, height)
+        val ratio = width.toFloat() / height.coerceAtLeast(1).toFloat()
+        Matrix.perspectiveM(projMatrix, 0, fov, ratio, near, far)
+    }
+
+    fun updateViewProjection(
+        eyeX: Float, eyeY: Float, eyeZ: Float,
+        centerX: Float, centerY: Float, centerZ: Float
+    ) {
+        Matrix.setLookAtM(viewMatrix, 0, eyeX, eyeY, eyeZ, centerX, centerY, centerZ, 0f, 1f, 0f)
+        Matrix.multiplyMM(vpMatrix, 0, projMatrix, 0, viewMatrix, 0)
+    }
+
+    fun useMainProgram(cullFace: Int = GLES20.GL_BACK) {
+        if (activeProgram != program) {
+            GLES20.glUseProgram(program)
+            activeProgram = program
+        }
+        if (currentCullMode != cullFace) {
+            GLES20.glCullFace(cullFace)
+            currentCullMode = cullFace
+        }
+    }
+
+    private fun useOutlineProgram() {
+        if (activeProgram != outlineProgram) {
+            GLES20.glUseProgram(outlineProgram)
+            activeProgram = outlineProgram
+        }
+        if (currentCullMode != GLES20.GL_FRONT) {
+            GLES20.glCullFace(GLES20.GL_FRONT)
+            currentCullMode = GLES20.GL_FRONT
+        }
+    }
+
+    fun setBounceLight(r: Float, g: Float, b: Float) {
+        useMainProgram(GLES20.GL_BACK)
+        GLES20.glUniform3f(bounceColorHandle, r, g, b)
+    }
+
+    fun drawOutlinedMesh(
+        mesh: Mesh3D,
+        tx: Float, ty: Float, tz: Float,
+        sx: Float, sy: Float, sz: Float,
+        rotYDeg: Float,
+        r: Float, g: Float, b: Float, a: Float,
+        emissive: Float,
+        outlineWidth: Float,
+        specStrength: Float = 0.28f
+    ) {
+        Matrix.setIdentityM(modelMatrix, 0)
+        Matrix.translateM(modelMatrix, 0, tx, ty, tz)
+        if (rotYDeg != 0f) Matrix.rotateM(modelMatrix, 0, rotYDeg, 0f, 1f, 0f)
+        Matrix.scaleM(modelMatrix, 0, sx, sy, sz)
+        Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
+
+        if (a >= 0.95f && outlineWidth > 0f) {
+            useOutlineProgram()
+            GLES20.glUniformMatrix4fv(outVpHandle, 1, false, vpMatrix, 0)
+            GLES20.glUniformMatrix4fv(outModelHandle, 1, false, modelMatrix, 0)
+            GLES20.glUniform1f(outWidthHandle, outlineWidth)
+            GLES20.glUniform4f(outColorHandle, 0.16f, 0.09f, 0.07f, 1f)
+            mesh.draw(outPosHandle, outNormHandle)
+        }
+
+        useMainProgram(GLES20.GL_BACK)
+        GLES20.glUniformMatrix4fv(mvpHandle, 1, false, mvpMatrix, 0)
+        GLES20.glUniformMatrix4fv(modelHandle, 1, false, modelMatrix, 0)
+        GLES20.glUniform4f(colorHandle, r, g, b, a)
+        GLES20.glUniform1f(emissiveHandle, emissive)
+        GLES20.glUniform1f(specStrengthHandle, specStrength)
+        mesh.draw(posHandle, normHandle)
+    }
+
+    fun drawMesh(
+        mesh: Mesh3D,
+        tx: Float, ty: Float, tz: Float,
+        sx: Float, sy: Float, sz: Float,
+        rotYDeg: Float,
+        r: Float, g: Float, b: Float, a: Float,
+        emissive: Float,
+        specStrength: Float = 0.22f
+    ) {
+        useMainProgram(GLES20.GL_BACK)
+        Matrix.setIdentityM(modelMatrix, 0)
+        Matrix.translateM(modelMatrix, 0, tx, ty, tz)
+        if (rotYDeg != 0f) Matrix.rotateM(modelMatrix, 0, rotYDeg, 0f, 1f, 0f)
+        Matrix.scaleM(modelMatrix, 0, sx, sy, sz)
+        Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
+
+        GLES20.glUniformMatrix4fv(mvpHandle, 1, false, mvpMatrix, 0)
+        GLES20.glUniformMatrix4fv(modelHandle, 1, false, modelMatrix, 0)
+        GLES20.glUniform4f(colorHandle, r, g, b, a)
+        GLES20.glUniform1f(emissiveHandle, emissive)
+        GLES20.glUniform1f(specStrengthHandle, specStrength)
+        mesh.draw(posHandle, normHandle)
+    }
+
+    fun drawChefBody(
+        cx: Float,
+        baseY: Float,
+        cz: Float,
+        yawRad: Float,
+        outfit: ChefOutfit,
+        skin: ChefSkin,
+        colorIndex: Int,
+        walkCycle: Float,
+        dashing: Boolean,
+        chopping: Boolean,
+        hasHeldItem: Boolean,
+        animTime: Float,
+        isActive: Boolean,
+        drawGroundRing: Boolean,
+        drawHeldItemFn: ((HeldItem, Float, Float, Float, Float) -> Unit)? = null,
+        heldItem: HeldItem? = null
+    ) {
+        val ar: Float; val ag: Float; val ab: Float
+        if (colorIndex == 0 || outfit != ChefOutfit.CLASSIC_APRON) {
+            ar = outfit.tunicR; ag = outfit.tunicG; ab = outfit.tunicB
+        } else when (colorIndex % 4) {
+            1 -> { ar = 0.24f; ag = 0.56f; ab = 0.98f }
+            2 -> { ar = 0.18f; ag = 0.80f; ab = 0.54f }
+            else -> { ar = 0.60f; ag = 0.30f; ab = 0.96f }
+        }
+
+        val yawDeg = (yawRad * 180.0 / PI).toFloat()
+        val dashBoost = if (dashing) 0.08f else 0f
+        val bob = abs(sin(walkCycle)) * (if (dashing) 0.11f else 0.08f) + dashBoost
+        val squashY = if (dashing) 0.92f else 1.0f
+        val stretchXZ = if (dashing) 1.08f else 1.0f
+        val fwdX = sin(yawRad)
+        val fwdZ = kotlin.math.cos(yawRad)
+        val sideX = kotlin.math.cos(yawRad)
+        val sideZ = -sin(yawRad)
+
+        if (drawGroundRing) {
+            // Soft directional contact shadow + active halo ring
+            drawMesh(meshes.cylinder, cx + 0.04f, baseY + 0.018f, cz + 0.05f, 0.80f, 0.02f, 0.80f, 0f, 0.06f, 0.05f, 0.05f, 0.34f, 0f, 0f)
+            val ringR = if (isActive) 1.0f else ar
+            val ringG = if (isActive) 0.86f else ag
+            val ringB = if (isActive) 0.20f else ab
+            val pulse = if (isActive) 0.94f + 0.08f * sin(animTime * 6f) else 0.84f
+            if (isActive) {
+                drawMesh(meshes.cylinder, cx, baseY + 0.015f, cz, 1.04f, 0.01f, 1.04f, 0f, 1.0f, 0.88f, 0.32f, 0.20f, 0.55f, 0f)
+            }
+            drawMesh(meshes.ring, cx, baseY + 0.04f, cz, pulse, 0.02f, pulse, animTime * 38f, ringR, ringG, ringB, 0.96f, 0.60f)
+            drawMesh(meshes.cone, cx + fwdX * 0.49f, baseY + 0.05f, cz + fwdZ * 0.49f, 0.16f, 0.06f, 0.19f, yawDeg, ringR, ringG, ringB, 0.96f, 0.62f)
+        }
+
+        // Sculpted chibi boots
+        val stride = sin(walkCycle) * 0.15f
+        drawOutlinedMesh(meshes.capsule, cx + sideX * 0.13f + fwdX * stride, baseY + 0.09f, cz + sideZ * 0.13f + fwdZ * stride, 0.24f, 0.22f, 0.26f, yawDeg + 90f, 0.30f, 0.20f, 0.18f, 1f, 0.05f, 0.010f)
+        drawOutlinedMesh(meshes.capsule, cx - sideX * 0.13f - fwdX * stride, baseY + 0.09f, cz - sideZ * 0.13f - fwdZ * stride, 0.24f, 0.22f, 0.26f, yawDeg + 90f, 0.30f, 0.20f, 0.18f, 1f, 0.05f, 0.010f)
+
+        // Plump Rounded Torso + Crisp Apron + Golden Sash Buckle
+        val leanFwd = if (dashing) 0.09f else 0f
+        drawOutlinedMesh(meshes.sphere, cx + fwdX * leanFwd, baseY + 0.42f + bob, cz + fwdZ * leanFwd, 0.56f * stretchXZ, 0.48f * squashY, 0.52f * stretchXZ, yawDeg, ar, ag, ab, 1f, 0.10f, 0.013f)
+        drawOutlinedMesh(meshes.bevelBox, cx + fwdX * (0.09f + leanFwd), baseY + 0.44f + bob, cz + fwdZ * (0.09f + leanFwd), 0.36f, 0.34f * squashY, 0.42f, yawDeg, 0.99f, 0.98f, 0.96f, 1f, 0.08f, 0.009f)
+        drawMesh(meshes.cylinder, cx + fwdX * leanFwd, baseY + 0.36f + bob, cz + fwdZ * leanFwd, 0.52f * stretchXZ, 0.07f, 0.48f * stretchXZ, yawDeg, ar * 0.78f, ag * 0.78f, ab * 0.78f, 1f, 0.06f)
+        drawMesh(meshes.bevelBox, cx + fwdX * (0.26f + leanFwd), baseY + 0.36f + bob, cz + fwdZ * (0.26f + leanFwd), 0.11f, 0.09f, 0.05f, yawDeg, 1.0f, 0.84f, 0.24f, 1f, 0.26f, 0.35f)
+
+        // Expressive Head with periodic blink, catchlights & rosy cheeks
+        val headX = cx + fwdX * (leanFwd * 1.4f)
+        val headZ = cz + fwdZ * (leanFwd * 1.4f)
+        val headY = baseY + 0.90f + bob
+        drawOutlinedMesh(meshes.sphere, headX, headY, headZ, 0.51f, 0.47f, 0.51f, yawDeg, 1.0f, 0.86f, 0.72f, 1f, 0.10f, 0.013f)
+
+        val blinkPhase = (animTime * 0.8f + colorIndex * 1.37f) % 4.4f
+        val isBlinking = !dashing && blinkPhase > 4.24f
+        val eyeH = when {
+            isBlinking -> 0.022f
+            dashing -> 0.115f
+            else -> 0.095f
+        }
+        drawMesh(meshes.sphere, headX + fwdX * 0.225f + sideX * 0.095f, headY + 0.03f, headZ + fwdZ * 0.225f + sideZ * 0.095f, 0.075f, eyeH, 0.065f, 0f, 0.10f, 0.07f, 0.07f, 1f, 0.04f, 0.48f)
+        drawMesh(meshes.sphere, headX + fwdX * 0.225f - sideX * 0.095f, headY + 0.03f, headZ + fwdZ * 0.225f - sideZ * 0.095f, 0.075f, eyeH, 0.065f, 0f, 0.10f, 0.07f, 0.07f, 1f, 0.04f, 0.48f)
+        if (!isBlinking) {
+            drawMesh(meshes.sphere, headX + fwdX * 0.255f + sideX * 0.105f, headY + 0.055f, headZ + fwdZ * 0.255f + sideZ * 0.105f, 0.026f, 0.026f, 0.026f, 0f, 1.0f, 1.0f, 1.0f, 1f, 0.58f)
+            drawMesh(meshes.sphere, headX + fwdX * 0.255f - sideX * 0.085f, headY + 0.055f, headZ + fwdZ * 0.255f - sideZ * 0.085f, 0.026f, 0.026f, 0.026f, 0f, 1.0f, 1.0f, 1.0f, 1f, 0.58f)
+        }
+        // Rosy cheeks
+        drawMesh(meshes.sphere, headX + fwdX * 0.205f + sideX * 0.155f, headY - 0.04f, headZ + fwdZ * 0.205f + sideZ * 0.155f, 0.085f, 0.052f, 0.052f, 0f, 1.0f, 0.54f, 0.60f, 0.92f, 0.16f)
+        drawMesh(meshes.sphere, headX + fwdX * 0.205f - sideX * 0.155f, headY - 0.04f, headZ + fwdZ * 0.205f - sideZ * 0.155f, 0.085f, 0.052f, 0.052f, 0f, 1.0f, 0.54f, 0.60f, 0.92f, 0.16f)
+
+        // Expressive Chef Hands + Chopping Knife Pump
+        val armSwing = sin(walkCycle) * 0.14f
+        val chopMotion = if (chopping) abs(sin(animTime * 22f)) * 0.22f else 0f
+        val handFwdL = if (hasHeldItem) 0.30f else 0.14f + armSwing
+        val handFwdR = if (hasHeldItem) 0.30f else if (chopping) 0.28f else 0.14f - armSwing
+        drawOutlinedMesh(meshes.sphere, cx + fwdX * handFwdL + sideX * 0.28f, baseY + 0.55f + bob, cz + fwdZ * handFwdL + sideZ * 0.28f, 0.16f, 0.16f, 0.16f, 0f, 1.0f, 0.86f, 0.72f, 1f, 0.08f, 0.010f)
+        drawOutlinedMesh(meshes.sphere, cx + fwdX * handFwdR - sideX * 0.28f, baseY + 0.55f + bob + chopMotion, cz + fwdZ * handFwdR - sideZ * 0.28f, 0.16f, 0.16f, 0.16f, 0f, 1.0f, 0.86f, 0.72f, 1f, 0.08f, 0.010f)
+
+        if (chopping && !hasHeldItem) {
+            // Chef chopping cleaver in right hand during chop action
+            drawMesh(meshes.bevelBox, cx + fwdX * 0.42f - sideX * 0.25f, baseY + 0.56f + bob + chopMotion, cz + fwdZ * 0.42f - sideZ * 0.25f, 0.06f, 0.10f, 0.28f, yawDeg, 0.92f, 0.95f, 0.99f, 1f, 0.12f, 0.45f)
+        }
+
+        // Sculpted 3D Hat
+        drawChefHat3D(skin, headX, headY + 0.25f, headZ, yawDeg, fwdX, fwdZ, sideX, sideZ, animTime)
+
+        if (heldItem != null && drawHeldItemFn != null) {
+            drawHeldItemFn(heldItem, cx + fwdX * 0.54f, baseY + 0.65f + bob, cz + fwdZ * 0.54f, yawDeg)
+        }
+    }
+
+    fun drawChefBody(chef: ChefEntity, animTime: Float, isActive: Boolean, drawHeldItemFn: (HeldItem, Float, Float, Float, Float) -> Unit) {
+        drawChefBody(
+            cx = chef.x,
+            baseY = 0f,
+            cz = chef.z,
+            yawRad = chef.facingYaw,
+            outfit = chef.outfit,
+            skin = chef.skin,
+            colorIndex = chef.colorIndex,
+            walkCycle = chef.walkCycle,
+            dashing = chef.dashing,
+            chopping = chef.chopping,
+            hasHeldItem = chef.holdingItem != null,
+            animTime = animTime,
+            isActive = isActive,
+            drawGroundRing = true,
+            drawHeldItemFn = drawHeldItemFn,
+            heldItem = chef.holdingItem
+        )
+    }
+
+    fun drawChefHat3D(
+        skin: ChefSkin,
+        cx: Float,
+        hy: Float,
+        cz: Float,
+        yawDeg: Float,
+        fwdX: Float,
+        fwdZ: Float,
+        sideX: Float,
+        sideZ: Float,
+        animTime: Float
+    ) {
+        when (skin) {
+            ChefSkin.CLASSIC_TOQUE -> {
+                drawOutlinedMesh(meshes.cylinder, cx, hy, cz, 0.40f, 0.20f, 0.40f, yawDeg, 0.99f, 0.99f, 0.99f, 1f, 0.10f, 0.011f)
+                drawOutlinedMesh(meshes.sphere, cx, hy + 0.22f, cz, 0.46f, 0.30f, 0.46f, yawDeg, 0.99f, 0.99f, 0.99f, 1f, 0.12f, 0.011f)
+                drawMesh(meshes.sphere, cx + sideX * 0.14f, hy + 0.18f, cz + sideZ * 0.14f, 0.32f, 0.24f, 0.32f, yawDeg, 0.98f, 0.98f, 0.99f, 1f, 0.12f)
+                drawMesh(meshes.sphere, cx - sideX * 0.14f, hy + 0.18f, cz - sideZ * 0.14f, 0.32f, 0.24f, 0.32f, yawDeg, 0.98f, 0.98f, 0.99f, 1f, 0.12f)
+            }
+            ChefSkin.CAT_EARS -> {
+                drawOutlinedMesh(meshes.cylinder, cx, hy - 0.02f, cz, 0.44f, 0.10f, 0.44f, yawDeg, 1.0f, 0.72f, 0.82f, 1f, 0.10f, 0.010f)
+                drawOutlinedMesh(meshes.cone, cx + sideX * 0.16f, hy + 0.15f, cz + sideZ * 0.16f, 0.18f, 0.27f, 0.18f, yawDeg, 1.0f, 0.72f, 0.82f, 1f, 0.10f, 0.010f)
+                drawOutlinedMesh(meshes.cone, cx - sideX * 0.16f, hy + 0.15f, cz - sideZ * 0.16f, 0.18f, 0.27f, 0.18f, yawDeg, 1.0f, 0.72f, 0.82f, 1f, 0.10f, 0.010f)
+            }
+            ChefSkin.ONION_CAP -> {
+                drawOutlinedMesh(meshes.sphere, cx, hy + 0.08f, cz, 0.48f, 0.34f, 0.48f, yawDeg, 0.98f, 0.72f, 0.22f, 1f, 0.10f, 0.011f)
+                drawOutlinedMesh(meshes.cone, cx, hy + 0.32f, cz, 0.14f, 0.24f, 0.14f, yawDeg, 0.26f, 0.86f, 0.34f, 1f, 0.12f, 0.009f)
+            }
+            ChefSkin.ROYAL_CROWN -> {
+                drawOutlinedMesh(meshes.cylinder, cx, hy + 0.04f, cz, 0.42f, 0.18f, 0.42f, yawDeg, 1.0f, 0.86f, 0.22f, 1f, 0.24f, 0.010f)
+                drawOutlinedMesh(meshes.cone, cx + sideX * 0.14f, hy + 0.21f, cz + sideZ * 0.14f, 0.13f, 0.20f, 0.13f, yawDeg, 1.0f, 0.88f, 0.28f, 1f, 0.28f, 0.009f)
+                drawOutlinedMesh(meshes.cone, cx - sideX * 0.14f, hy + 0.21f, cz - sideZ * 0.14f, 0.13f, 0.20f, 0.13f, yawDeg, 1.0f, 0.88f, 0.28f, 1f, 0.28f, 0.009f)
+                drawMesh(meshes.sphere, cx + fwdX * 0.20f, hy + 0.09f, cz + fwdZ * 0.20f, 0.08f, 0.08f, 0.08f, 0f, 0.96f, 0.18f, 0.28f, 1f, 0.40f)
+            }
+            ChefSkin.SUSHI_BANDANA -> {
+                drawOutlinedMesh(meshes.cylinder, cx, hy - 0.04f, cz, 0.48f, 0.12f, 0.48f, yawDeg, 0.20f, 0.82f, 0.76f, 1f, 0.12f, 0.010f)
+                drawOutlinedMesh(meshes.dome, cx, hy - 0.02f, cz, 0.44f, 0.36f, 0.44f, yawDeg, 0.99f, 0.99f, 0.99f, 1f, 0.10f, 0.010f)
+            }
+            ChefSkin.SPACE_VISOR -> {
+                drawMesh(meshes.sphere, cx, hy - 0.16f, cz, 0.60f, 0.54f, 0.60f, yawDeg, 0.48f, 0.90f, 1.0f, 0.42f, 0.30f, 0.50f)
+                drawMesh(meshes.cone, cx, hy + 0.24f, cz, 0.07f, 0.24f, 0.07f, yawDeg, 0.98f, 0.36f, 0.26f, 1f, 0.35f)
+            }
+            ChefSkin.PIRATE_TRICORN -> {
+                drawOutlinedMesh(meshes.cylinder, cx, hy + 0.01f, cz, 0.62f, 0.07f, 0.56f, yawDeg, 0.28f, 0.22f, 0.28f, 1f, 0.08f, 0.010f)
+                drawOutlinedMesh(meshes.cylinder, cx, hy + 0.14f, cz, 0.38f, 0.22f, 0.38f, yawDeg, 0.32f, 0.26f, 0.34f, 1f, 0.08f, 0.010f)
+                drawMesh(meshes.sphere, cx + fwdX * 0.20f, hy + 0.14f, cz + fwdZ * 0.20f, 0.10f, 0.10f, 0.06f, 0f, 1.0f, 0.84f, 0.24f, 1f, 0.32f)
+            }
+            ChefSkin.WIZARD_HAT -> {
+                drawOutlinedMesh(meshes.cylinder, cx, hy - 0.01f, cz, 0.66f, 0.06f, 0.66f, yawDeg, 0.46f, 0.26f, 0.88f, 1f, 0.14f, 0.010f)
+                drawOutlinedMesh(meshes.cone, cx, hy + 0.24f, cz, 0.40f, 0.48f, 0.40f, yawDeg, 0.52f, 0.30f, 0.94f, 1f, 0.16f, 0.011f)
+                drawMesh(meshes.cylinder, cx, hy + 0.06f, cz, 0.40f, 0.07f, 0.40f, yawDeg, 1.0f, 0.84f, 0.24f, 1f, 0.25f)
+            }
+            ChefSkin.DINO_HOOD -> {
+                drawOutlinedMesh(meshes.dome, cx, hy - 0.02f, cz, 0.52f, 0.44f, 0.52f, yawDeg, 0.32f, 0.80f, 0.38f, 1f, 0.10f, 0.011f)
+                drawOutlinedMesh(meshes.cone, cx - fwdX * 0.04f, hy + 0.26f, cz - fwdZ * 0.04f, 0.14f, 0.20f, 0.14f, yawDeg, 1.0f, 0.56f, 0.20f, 1f, 0.18f, 0.009f)
+                drawOutlinedMesh(meshes.cone, cx - fwdX * 0.18f, hy + 0.18f, cz - fwdZ * 0.18f, 0.12f, 0.16f, 0.12f, yawDeg, 1.0f, 0.56f, 0.20f, 1f, 0.18f, 0.009f)
+            }
+            ChefSkin.HALO_ANGEL -> {
+                drawOutlinedMesh(meshes.cylinder, cx, hy, cz, 0.38f, 0.18f, 0.38f, yawDeg, 0.99f, 0.99f, 0.99f, 1f, 0.10f, 0.010f)
+                drawMesh(meshes.torus, cx, hy + 0.28f + sin(animTime * 4f) * 0.03f, cz, 0.48f, 0.14f, 0.48f, animTime * 90f, 1.0f, 0.90f, 0.32f, 1f, 0.65f)
+            }
+        }
+    }
+
+    private fun compileShader(type: Int, code: String): Int {
+        return GLES20.glCreateShader(type).also { shader ->
+            GLES20.glShaderSource(shader, code)
+            GLES20.glCompileShader(shader)
+        }
+    }
+}

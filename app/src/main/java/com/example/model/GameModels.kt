@@ -406,7 +406,8 @@ data class StationCell(
     var fireTimer: Float = 0f,
     var cleanPlatesAvailable: Int = 0,
     var dirtyPlatesWaiting: Int = 0,
-    var washProgress: Float = 0f
+    var washProgress: Float = 0f,
+    var burnWarned: Boolean = false
 ) {
     fun isSolid(): Boolean = when (type) {
         StationType.FLOOR,
@@ -605,5 +606,8 @@ data class GameHudState(
     val earnedStars: Int = 0,
     val tipFlashText: String? = null,
     val fireCount: Int = 0,
-    val coinsPreview: Int = 0
+    val coinsPreview: Int = 0,
+    val peakCombo: Int = 0,
+    val speedTipsEarned: Int = 0,
+    val dishesBurnt: Int = 0
 )

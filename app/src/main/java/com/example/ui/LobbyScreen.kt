@@ -437,7 +437,7 @@ fun LobbyScreen(viewModel: KitchenViewModel) {
                                 }
                             }
 
-                            if (isHost && currentRoom != null) {
+                            if (isHost) {
                                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Row(
                                         modifier = Modifier.horizontalScroll(rememberScrollState()),

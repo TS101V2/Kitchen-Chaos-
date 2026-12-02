@@ -131,9 +131,15 @@ class KitchenSimulation(
     var prepTimerPaused: Boolean = LevelGuideCatalog.guideFor(level).newRecipes.isNotEmpty()
     var score: Int = 0
     var combo: Int = 0
+    var peakCombo: Int = 0
+    var speedTipsEarned: Int = 0
+    var dishesBurnt: Int = 0
     var ordersServed: Int = 0
     var ordersFailed: Int = 0
     var shiftEnded: Boolean = false
+
+    @Volatile var cameraShakeEnabled: Boolean = true
+    @Volatile var autoAssistEnabled: Boolean = false
 
     var bridgeOpen: Boolean = true
     var bridgeCycleTimer: Float = 0f
@@ -360,7 +366,7 @@ class KitchenSimulation(
             }
         }
 
-        // Update walk animation, timers & knockback decay for all chefs
+        // Update walk animation, timers, optional Sous-Chef assist & knockback decay
         for (i in chefs.indices) {
             val chef = chefs[i]
             if (chef != local) {
@@ -371,6 +377,11 @@ class KitchenSimulation(
                     val decay = exp(-clampedDt * 8.5f)
                     chef.knockVx *= decay
                     chef.knockVz *= decay
+                }
+                if (isSoloMode && autoAssistEnabled && !shiftEnded && chef.respawnTimer <= 0f) {
+                    runSousChefAutoAssist(chef, clampedDt)
+                } else if (isSoloMode) {
+                    chef.chopping = false
                 }
             }
             if (chef.respawnTimer > 0f) {
@@ -564,7 +575,7 @@ class KitchenSimulation(
             chef.vz = 0f
             chef.knockVx = 0f
             chef.knockVz = 0f
-            screenShake = 0.45f
+            if (cameraShakeEnabled) screenShake = 0.45f
             sfx.playBurnAlarm()
             tipFlashText = if (standing?.type == StationType.FLAME_JET) "Scorched by Vent!" else "Whoops! Watch your step!"
             tipFlashTimer = 1.4f
@@ -852,6 +863,7 @@ class KitchenSimulation(
         if (!hasContents) {
             cell.cookProgress = 0f
             cell.burnProgress = 0f
+            cell.burnWarned = false
             return
         }
 
@@ -900,8 +912,12 @@ class KitchenSimulation(
                 spawnBurst(cell.x + 0.5f, 1.0f, cell.z + 0.5f, 0.35f, 0.95f, 0.45f, 6)
             }
         } else {
-            // Simmering past done -> warning -> burn -> fire!
+            // Simmering past done -> warning chirp -> burn -> fire!
             cell.burnProgress += dt * 0.065f
+            if (cell.burnProgress >= 0.60f && !cell.burnWarned) {
+                cell.burnWarned = true
+                sfx.playBurnAlarm()
+            }
             if (cell.burnProgress > 0.65f && spawnParticles) {
                 particles.add(
                     Particle3D(
@@ -923,7 +939,8 @@ class KitchenSimulation(
             if (cell.burnProgress >= 1.0f) {
                 cell.item = markItemBurnt(item)
                 cell.onFire = true
-                screenShake = 0.5f
+                dishesBurnt++
+                if (cameraShakeEnabled) screenShake = 0.5f
                 sfx.playBurnAlarm()
                 tipFlashText = "FIRE! Grab the Extinguisher!"
                 tipFlashTimer = 2.5f
@@ -1058,6 +1075,84 @@ class KitchenSimulation(
         }
     }
 
+    /**
+     * Predicts the landing tile/floor coordinates of a throw so the 3D renderer
+     * can draw a crisp Overcooked-style targeting reticle ahead of the chef.
+     */
+    fun predictThrowLanding(chef: ChefEntity): Pair<Float, Float>? {
+        val held = chef.holdingItem ?: return null
+        if (held.kind != ItemKind.INGREDIENT || chef.respawnTimer > 0f) return null
+        var px = chef.x + sin(chef.facingYaw) * 0.42f
+        var py = 0.85f
+        var pz = chef.z + cos(chef.facingYaw) * 0.42f
+        var vx = sin(chef.facingYaw) * 3.8f
+        var vy = 3.35f
+        var vz = cos(chef.facingYaw) * 3.8f
+        val step = 0.04f
+        repeat(35) {
+            val nextX = px + vx * step
+            val nextZ = pz + vz * step
+            vy -= 7.6f * step
+            py += vy * step
+
+            val hitXCell = cellAt(nextX.toInt(), pz.toInt())
+            val blockX = hitXCell == null ||
+                hitXCell.type == StationType.WALL ||
+                hitXCell.type == StationType.PILLAR_OBSTACLE ||
+                (hitXCell.isSolid() && py < 0.72f)
+            if (blockX) vx = -vx * 0.46f else px = nextX
+
+            val hitZCell = cellAt(px.toInt(), nextZ.toInt())
+            val blockZ = hitZCell == null ||
+                hitZCell.type == StationType.WALL ||
+                hitZCell.type == StationType.PILLAR_OBSTACLE ||
+                (hitZCell.isSolid() && py < 0.72f)
+            if (blockZ) vz = -vz * 0.46f else pz = nextZ
+
+            val c = cellAt(px.toInt(), pz.toInt())
+            if (c != null && c.isSolid() &&
+                c.type != StationType.WALL && c.type != StationType.PILLAR_OBSTACLE &&
+                py <= 0.80f && vy <= 0f
+            ) {
+                return (c.x + 0.5f) to (c.z + 0.5f)
+            }
+            if (py <= 0.24f) {
+                return px to pz
+            }
+        }
+        return px to pz
+    }
+
+    private fun runSousChefAutoAssist(buddy: ChefEntity, dt: Float) {
+        if (buddy.holdingItem != null) {
+            buddy.chopping = false
+            return
+        }
+        var workStation: StationCell? = null
+        var bestDist = 1.45f
+        for (station in activeStations) {
+            val validChop = station.type == StationType.CHOPPING_BOARD &&
+                station.item?.kind == ItemKind.INGREDIENT &&
+                station.item?.ingredient?.let { it.type.needsChop && it.state == ItemPrepState.RAW } == true
+            val validWash = station.type == StationType.SINK && station.dirtyPlatesWaiting > 0
+            if (!validChop && !validWash) continue
+            val d = hypot((station.x + 0.5f) - buddy.x, (station.z + 0.5f) - buddy.z)
+            if (d < bestDist) {
+                bestDist = d
+                workStation = station
+            }
+        }
+        if (workStation == null) {
+            buddy.chopping = false
+            return
+        }
+        val dx = (workStation.x + 0.5f) - buddy.x
+        val dz = (workStation.z + 0.5f) - buddy.z
+        buddy.facingYaw = atan2(dx, dz)
+        buddy.chopping = true
+        processChopForChef(buddy, dt)
+    }
+
     private fun performThrowForChef(chef: ChefEntity) {
         val held = chef.holdingItem ?: return
         if (held.kind != ItemKind.INGREDIENT) return
@@ -1154,7 +1249,7 @@ class KitchenSimulation(
             val landedFloor = p.y <= 0.24f
 
             if (landedCounter || landedFloor) {
-                if (landedCounter && cell != null && !cell.onFire) {
+                if (cell != null && landedCounter && !cell.onFire) {
                     val ing = p.item.ingredient
                     val onCell = cell.item
                     if (onCell == null &&
@@ -1522,6 +1617,7 @@ class KitchenSimulation(
                 if (c.onFire) {
                     c.onFire = false
                     c.burnProgress = 0f
+                    c.burnWarned = false
                     putOutAny = true
                     spawnBurst(c.x + 0.5f, 0.9f, c.z + 0.5f, 0.85f, 0.92f, 1.0f, 10)
                 }
@@ -1892,12 +1988,19 @@ class KitchenSimulation(
             val servedOrder = orders.removeAt(orderIdx)
             val isFifoBonus = orderIdx == 0
             combo = if (isFifoBonus) (combo + 1).coerceAtMost(4) else 1
+            peakCombo = maxOf(peakCombo, combo)
             val tipBonus = combo * 15
-            val totalEarned = servedOrder.recipe.points + tipBonus
+            val speedBonus = if (servedOrder.remainingSec > servedOrder.maxSec * 0.55f) 10 else 0
+            speedTipsEarned += speedBonus
+            val totalEarned = servedOrder.recipe.points + tipBonus + speedBonus
             score += totalEarned
             ordersServed++
             sfx.playOrderBell()
-            tipFlashText = "${matched.name}! +$totalEarned (x$combo Tip)"
+            tipFlashText = if (speedBonus > 0) {
+                "${matched.name}! +$totalEarned (x$combo + Fast!)"
+            } else {
+                "${matched.name}! +$totalEarned (x$combo Tip)"
+            }
             tipFlashTimer = 2.0f
             spawnBurst(chef.x, 1.2f, chef.z, 1.0f, 0.85f, 0.2f, 10, ParticleShape.CONFETTI)
             spawnBurst(chef.x, 1.3f, chef.z, 0.3f, 0.95f, 0.55f, 8, ParticleShape.CONFETTI)
@@ -2038,7 +2141,10 @@ class KitchenSimulation(
             earnedStars = stars,
             tipFlashText = tipFlashText,
             fireCount = fires,
-            coinsPreview = coinsPreview
+            coinsPreview = coinsPreview,
+            peakCombo = peakCombo,
+            speedTipsEarned = speedTipsEarned,
+            dishesBurnt = dishesBurnt
         )
     }
 

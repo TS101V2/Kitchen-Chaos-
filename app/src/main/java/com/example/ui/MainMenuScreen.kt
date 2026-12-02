@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.MusicOff
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -34,6 +35,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -67,6 +71,8 @@ fun MainMenuScreen(
     val progressMap by viewModel.levelProgressMap.collectAsStateWithLifecycle()
     val statusMsg by viewModel.statusMessage.collectAsStateWithLifecycle()
     val bgmMuted by viewModel.bgmMuted.collectAsStateWithLifecycle()
+    val settings by viewModel.settingsState.collectAsStateWithLifecycle()
+    var showSettings by remember { mutableStateOf(false) }
 
     val profile = (profileUi as? UiState.Success)?.data
     val skin = ChefSkin.fromId(profile?.chefSkinId ?: "classic_toque")
@@ -137,7 +143,28 @@ fun MainMenuScreen(
                                 color = Color(0xB81E1614),
                                 shape = CircleShape,
                                 border = BorderStroke(1.5.dp, Color.White.copy(alpha = 0.4f)),
-                                modifier = Modifier.size(40.dp)
+                                modifier = Modifier.size(44.dp)
+                            ) {
+                                IconButton(
+                                    onClick = {
+                                        viewModel.playUiClick()
+                                        showSettings = true
+                                    },
+                                    modifier = Modifier.testTag("menu_settings_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Settings,
+                                        contentDescription = "Kitchen settings",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                            Surface(
+                                color = Color(0xB81E1614),
+                                shape = CircleShape,
+                                border = BorderStroke(1.5.dp, Color.White.copy(alpha = 0.4f)),
+                                modifier = Modifier.size(44.dp)
                             ) {
                                 IconButton(
                                     onClick = { viewModel.toggleBgmMute() },
@@ -147,7 +174,7 @@ fun MainMenuScreen(
                                         imageVector = if (bgmMuted) Icons.Filled.MusicOff else Icons.Filled.MusicNote,
                                         contentDescription = if (bgmMuted) "Unmute music" else "Mute music",
                                         tint = if (bgmMuted) Color(0xFFFF8A80) else SaffronGold,
-                                        modifier = Modifier.size(18.dp)
+                                        modifier = Modifier.size(20.dp)
                                     )
                                 }
                             }
@@ -155,7 +182,7 @@ fun MainMenuScreen(
                                 color = Color(0xB81E1614),
                                 shape = CircleShape,
                                 border = BorderStroke(1.5.dp, Color.White.copy(alpha = 0.4f)),
-                                modifier = Modifier.size(40.dp)
+                                modifier = Modifier.size(44.dp)
                             ) {
                                 IconButton(
                                     onClick = onSignOut,
@@ -165,7 +192,7 @@ fun MainMenuScreen(
                                         imageVector = Icons.AutoMirrored.Filled.Logout,
                                         contentDescription = "Sign out",
                                         tint = Color.White,
-                                        modifier = Modifier.size(18.dp)
+                                        modifier = Modifier.size(20.dp)
                                     )
                                 }
                             }
@@ -175,6 +202,8 @@ fun MainMenuScreen(
                                 .align(Alignment.BottomStart)
                                 .padding(14.dp)
                         ) {
+                            KitchenChaosLogoBadge()
+                            Spacer(modifier = Modifier.height(6.dp))
                             Text(
                                 text = stringResource(R.string.app_name),
                                 style = MaterialTheme.typography.headlineLarge,
@@ -235,7 +264,10 @@ fun MainMenuScreen(
                     leadingContent = {
                         Icon(Icons.Filled.Public, contentDescription = null, tint = Color.White)
                     },
-                    onClick = { viewModel.navigateTo(AppScreen.MULTIPLAYER_HUB) }
+                    onClick = {
+                        viewModel.playUiClick()
+                        viewModel.navigateTo(AppScreen.MULTIPLAYER_HUB)
+                    }
                 )
 
                 Spacer(modifier = Modifier.height(10.dp))
@@ -249,7 +281,10 @@ fun MainMenuScreen(
                     leadingContent = {
                         Icon(Icons.Filled.Groups, contentDescription = null, tint = Color.White)
                     },
-                    onClick = { viewModel.navigateTo(AppScreen.CAMPAIGN) }
+                    onClick = {
+                        viewModel.playUiClick()
+                        viewModel.navigateTo(AppScreen.CAMPAIGN)
+                    }
                 )
 
                 Spacer(modifier = Modifier.height(10.dp))
@@ -268,7 +303,10 @@ fun MainMenuScreen(
                         leadingContent = {
                             Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = EspressoInk)
                         },
-                        onClick = { viewModel.startSoloLevel(LevelCatalog.levels.first()) }
+                        onClick = {
+                            viewModel.playUiClick()
+                            viewModel.startSoloLevel(LevelCatalog.levels.first())
+                        }
                     )
                     OvercookedTactileButton(
                         text = if (claimableQuests > 0) "SHOP ($claimableQuests!)" else "CHEF SHOP",
@@ -279,10 +317,24 @@ fun MainMenuScreen(
                         leadingContent = {
                             Icon(Icons.Filled.Checkroom, contentDescription = null, tint = Color.White)
                         },
-                        onClick = { viewModel.navigateTo(AppScreen.WARDROBE) }
+                        onClick = {
+                            viewModel.playUiClick()
+                            viewModel.navigateTo(AppScreen.WARDROBE)
+                        }
                     )
                 }
             }
+        }
+
+        if (showSettings) {
+            KitchenSettingsDialog(
+                settings = settings,
+                onUpdate = { viewModel.updateSettings(it) },
+                onDismiss = {
+                    viewModel.playUiClick()
+                    showSettings = false
+                }
+            )
         }
     }
 }

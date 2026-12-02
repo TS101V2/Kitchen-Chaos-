@@ -20,6 +20,8 @@ jobs:
   build:
     name: Build APK
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     env:
       # Becomes "true" once the KEYSTORE_BASE64 repository secret is configured
       RELEASE_SECRETS_SET: ${{ secrets.KEYSTORE_BASE64 != '' }}
@@ -92,6 +94,12 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: printf 'GEMINI_API_KEY=%s\n' "$GEMINI_API_KEY" > .env
 
+      - name: Run unit & Robolectric tests
+        run: gradle :app:testDebugUnitTest
+
+      - name: Run Android Lint
+        run: gradle :app:lintDebug
+
       - name: Build debug APK
         run: gradle assembleDebug
 
@@ -128,6 +136,24 @@ jobs:
           name: KitchenChaos-release-apk
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
+
+      - name: Upload unit test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: KitchenChaos-unit-test-report
+          path: app/build/reports/tests/testDebugUnitTest/
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Upload Android Lint report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: KitchenChaos-lint-report
+          path: app/build/reports/lint-results-debug.*
+          retention-days: 14
+          if-no-files-found: ignore
 
   # Optional: pushing a tag like v1.0.0 creates a GitHub Release and attaches the APKs
   release:

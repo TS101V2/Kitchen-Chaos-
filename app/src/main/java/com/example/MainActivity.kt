@@ -24,6 +24,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.data.KitchenRepository
+import com.example.data.SettingsPreferences
 import com.example.data.attemptAutoSignIn
 import com.example.data.authStateFlow
 import com.example.data.signOut
@@ -106,7 +107,8 @@ fun AppContent() {
                         KitchenViewModel(
                             repository = repo,
                             currentUserId = uid,
-                            initialDisplayName = displayName
+                            initialDisplayName = displayName,
+                            settingsPreferences = SettingsPreferences(app)
                         )
                     }
                 }

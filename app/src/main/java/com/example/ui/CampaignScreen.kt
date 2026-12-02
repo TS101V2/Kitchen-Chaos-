@@ -142,15 +142,14 @@ fun CampaignScreen(viewModel: KitchenViewModel) {
             ) {
                 val drawableRes = when (selectedWorld) {
                     0 -> R.drawable.img_world_bistro
-                    1, 4 -> R.drawable.img_world_sushi
+                    1 -> R.drawable.img_world_sushi
                     2 -> R.drawable.img_world_volcano
-                    else -> R.drawable.img_hero_kitchen
+                    3 -> R.drawable.img_world_space
+                    4 -> R.drawable.img_world_glacier
+                    else -> R.drawable.img_world_candy
                 }
-                val worldTint = when (selectedWorld) {
-                    4 -> Color(0x552EC4FF) // Frost Glacier tint
-                    5 -> Color(0x55FF6B9D) // Candy Castle tint
-                    else -> Color(0x11000000)
-                }
+                val worldStars = levels.sumOf { (progressMap[it.id]?.stars ?: 0L).toInt() }
+                val worldMaxStars = levels.size * 3
 
                 Surface(
                     modifier = Modifier
@@ -172,10 +171,32 @@ fun CampaignScreen(viewModel: KitchenViewModel) {
                                 .fillMaxSize()
                                 .background(
                                     Brush.verticalGradient(
-                                        listOf(worldTint, Color(0xDC140B09))
+                                        listOf(Color(0x14000000), Color(0xDC140B09))
                                     )
                                 )
                         )
+                        Surface(
+                            color = Color(0xCC261712),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.5.dp, SaffronGold),
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(Icons.Filled.Star, contentDescription = null, tint = SaffronGold, modifier = Modifier.size(14.dp))
+                                Text(
+                                    text = "$worldStars/$worldMaxStars",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = Color.White
+                                )
+                            }
+                        }
                         Column(
                             modifier = Modifier
                                 .align(Alignment.BottomStart)

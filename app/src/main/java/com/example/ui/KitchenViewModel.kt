@@ -7,7 +7,9 @@ import com.example.audio.BackgroundMusicEngine
 import com.example.audio.BgmTrack
 import com.example.audio.SoundEffectsEngine
 import com.example.audio.VoiceChatManager
+import com.example.data.GameSettings
 import com.example.data.KitchenRepository
+import com.example.data.SettingsPreferences
 import com.example.engine.KitchenSimulation
 import com.example.model.ChatMessage
 import com.example.model.ChefOutfit
@@ -58,7 +60,8 @@ enum class AppScreen {
 class KitchenViewModel(
     private val repository: KitchenRepository,
     val currentUserId: String,
-    initialDisplayName: String
+    initialDisplayName: String,
+    private val settingsPreferences: SettingsPreferences? = null
 ) : ViewModel() {
 
     val sfx = SoundEffectsEngine()
@@ -80,10 +83,13 @@ class KitchenViewModel(
     private val _hudState = MutableStateFlow(GameHudState())
     val hudState = _hudState.asStateFlow()
 
-    private val _sfxMuted = MutableStateFlow(false)
+    private val _settingsState = MutableStateFlow(settingsPreferences?.load() ?: GameSettings())
+    val settingsState = _settingsState.asStateFlow()
+
+    private val _sfxMuted = MutableStateFlow(_settingsState.value.sfxMuted)
     val sfxMuted = _sfxMuted.asStateFlow()
 
-    private val _bgmMuted = MutableStateFlow(false)
+    private val _bgmMuted = MutableStateFlow(_settingsState.value.bgmMuted)
     val bgmMuted = _bgmMuted.asStateFlow()
 
     private val _lastShiftReward = MutableStateFlow<ShiftRewardSummary?>(null)
@@ -106,6 +112,7 @@ class KitchenViewModel(
     private var resultSavedForMatch = false
 
     init {
+        applySettingsToEngines(_settingsState.value)
         bgm.setTrack(BgmTrack.MENU)
         viewModelScope.launch {
             repository.ensureUserProfile(initialDisplayName).onFailure { err ->
@@ -259,16 +266,42 @@ class KitchenViewModel(
         _statusMessage.value = null
     }
 
+    fun playUiClick() {
+        sfx.playUiClick()
+    }
+
+    fun updateSettings(next: GameSettings) {
+        val clamped = next.copy(
+            sfxVolume = next.sfxVolume.coerceIn(0f, 1f),
+            bgmVolume = next.bgmVolume.coerceIn(0f, 1f),
+            joystickScale = next.joystickScale.coerceIn(0.85f, 1.25f)
+        )
+        _settingsState.value = clamped
+        _sfxMuted.value = clamped.sfxMuted
+        _bgmMuted.value = clamped.bgmMuted
+        applySettingsToEngines(clamped)
+        settingsPreferences?.save(clamped)
+    }
+
+    private fun applySettingsToEngines(settings: GameSettings) {
+        sfx.masterVolume = settings.sfxVolume
+        sfx.muted = settings.sfxMuted
+        bgm.masterVolume = settings.bgmVolume
+        bgm.muted = settings.bgmMuted
+        currentSimulation?.let { sim ->
+            sim.cameraShakeEnabled = settings.cameraShakeEnabled
+            sim.autoAssistEnabled = settings.sousChefAutoAssist
+        }
+    }
+
     fun toggleSfxMute() {
         val next = !_sfxMuted.value
-        _sfxMuted.value = next
-        sfx.muted = next
+        updateSettings(_settingsState.value.copy(sfxMuted = next))
     }
 
     fun toggleBgmMute() {
         val next = !_bgmMuted.value
-        _bgmMuted.value = next
-        bgm.muted = next
+        updateSettings(_settingsState.value.copy(bgmMuted = next))
     }
 
     fun equipChefLoadout(
@@ -372,7 +405,10 @@ class KitchenViewModel(
             isHostAuthoritative = true,
             localChefId = currentUserId,
             sfx = sfx
-        )
+        ).apply {
+            cameraShakeEnabled = _settingsState.value.cameraShakeEnabled
+            autoAssistEnabled = _settingsState.value.sousChefAutoAssist
+        }
         sim.initSoloChefs(
             playerName = prof.displayName,
             skin = ChefSkin.fromId(prof.chefSkinId),
@@ -605,7 +641,9 @@ class KitchenViewModel(
             isHostAuthoritative = isHost,
             localChefId = currentUserId,
             sfx = sfx
-        )
+        ).apply {
+            cameraShakeEnabled = _settingsState.value.cameraShakeEnabled
+        }
         sim.syncRosterFromRoomPlayers(roomPlayers.value, localTrail)
         currentSimulation = sim
         _hudState.value = sim.buildHudState()
@@ -703,6 +741,7 @@ class KitchenViewModel(
             )
             if (!resultSavedForMatch) {
                 resultSavedForMatch = true
+                sfx.playStarEarned(hud.earnedStars)
                 viewModelScope.launch {
                     repository.recordShiftResult(
                         levelId = sim.level.id,

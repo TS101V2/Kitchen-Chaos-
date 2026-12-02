@@ -4,6 +4,7 @@ import android.opengl.GLSurfaceView
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -57,6 +58,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -107,16 +109,18 @@ fun WardrobeScreen(viewModel: KitchenViewModel) {
         prof.unlockedCosmetics.toSet() + setOf("classic_toque", "onion_cap", "classic_apron", "trail_flour")
     }
 
+    val previewRenderer = remember {
+        ChefPreviewRenderer(
+            skinProvider = { ChefSkin.fromId(previewSkinId) },
+            outfitProvider = { ChefOutfit.fromId(previewOutfitId) },
+            trailProvider = { ChefTrail.fromId(previewTrailId) }
+        )
+    }
+
     val previewView = remember {
         GLSurfaceView(context).apply {
             setEGLContextClientVersion(2)
-            setRenderer(
-                ChefPreviewRenderer(
-                    skinProvider = { ChefSkin.fromId(previewSkinId) },
-                    outfitProvider = { ChefOutfit.fromId(previewOutfitId) },
-                    trailProvider = { ChefTrail.fromId(previewTrailId) }
-                )
-            )
+            setRenderer(previewRenderer)
             renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
         }
     }
@@ -228,8 +232,31 @@ fun WardrobeScreen(viewModel: KitchenViewModel) {
                         shape = RoundedCornerShape(18.dp),
                         border = BorderStroke(2.5.dp, CocoaOutline)
                     ) {
-                        Box(modifier = Modifier.fillMaxSize()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .pointerInput(previewRenderer) {
+                                    detectHorizontalDragGestures { _, dragAmount ->
+                                        previewRenderer.userSpinOffsetDeg =
+                                            (previewRenderer.userSpinOffsetDeg + dragAmount * 0.65f) % 360f
+                                    }
+                                }
+                        ) {
                             AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
+                            Surface(
+                                color = Color(0xB8261712),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(8.dp)
+                            ) {
+                                Text(
+                                    text = "Drag to spin",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                )
+                            }
                             Surface(
                                 color = Color(0xCC261712),
                                 shape = RoundedCornerShape(8.dp),
@@ -238,7 +265,7 @@ fun WardrobeScreen(viewModel: KitchenViewModel) {
                                     .padding(8.dp)
                             ) {
                                 Text(
-                                    text = "${ChefSkin.fromId(previewSkinId).displayName} • ${ChefOutfit.fromId(previewOutfitId).displayName}",
+                                    text = "${ChefSkin.fromId(previewSkinId).displayName} • ${ChefOutfit.fromId(previewOutfitId).displayName} • ${ChefTrail.fromId(previewTrailId).displayName}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = SaffronGold,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),

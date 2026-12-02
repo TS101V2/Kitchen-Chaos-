@@ -59,6 +59,8 @@ class BackgroundMusicEngine {
             if (value) stopTrackLoop() else if (currentTrack != BgmTrack.SILENT) startTrackLoop()
         }
 
+    @Volatile var masterVolume: Float = 0.70f
+
     @Volatile var currentTrack: BgmTrack = BgmTrack.SILENT
         private set
 
@@ -143,6 +145,7 @@ class BackgroundMusicEngine {
                     val percActive = pattern.hasPercussion || hurryUp
                     val isKickStep = percActive && (step % 4 == 0)
                     val isHatStep = percActive && (step % 2 == 1)
+                    val bgmGain = masterVolume.coerceIn(0f, 1f).toDouble()
 
                     val pcm = ShortArray(samples)
                     for (i in 0 until samples) {
@@ -173,7 +176,7 @@ class BackgroundMusicEngine {
                             percSig += n * exp(-t * 22.0) * 0.032
                         }
 
-                        val total = (leadSig + bassSig + harmSig + percSig).coerceIn(-0.48, 0.48)
+                        val total = ((leadSig + bassSig + harmSig + percSig) * bgmGain).coerceIn(-0.48, 0.48)
                         pcm[i] = (total * Short.MAX_VALUE).toInt().toShort()
                     }
                     audioTrack.write(pcm, 0, pcm.size)

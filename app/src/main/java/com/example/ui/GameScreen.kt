@@ -6,6 +6,13 @@ import android.opengl.GLSurfaceView
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -34,13 +41,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Diamond
 import androidx.compose.material.icons.filled.LocalFireDepartment
-import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.MonetizationOn
@@ -48,6 +55,7 @@ import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.MusicOff
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Replay
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.outlined.StarOutline
@@ -72,8 +80,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -99,6 +110,7 @@ import com.example.ui.theme.SaffronGold
 import com.example.ui.theme.SkyChef
 import com.example.ui.theme.WarmCardLight
 import com.example.ui.theme.WarmCreamBg
+import kotlinx.coroutines.delay
 import kotlin.math.hypot
 
 @Composable
@@ -113,11 +125,14 @@ fun GameScreen(viewModel: KitchenViewModel) {
         )
     }
     var pauseOpen by remember { mutableStateOf(false) }
+    var settingsOpen by remember { mutableStateOf(false) }
     var chatOpen by remember { mutableStateOf(false) }
     var chatDraft by remember { mutableStateOf("") }
+    var kickoffText by remember(activeSim) { mutableStateOf<String?>(null) }
 
     BackHandler {
         when {
+            settingsOpen -> settingsOpen = false
             guideOpen -> {
                 guideInfo?.level?.id?.let { viewModel.markGuideSeen(it) }
                 guideOpen = false
@@ -128,8 +143,10 @@ fun GameScreen(viewModel: KitchenViewModel) {
     }
 
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val hud by viewModel.hudState.collectAsStateWithLifecycle()
+    val settings by viewModel.settingsState.collectAsStateWithLifecycle()
     val sfxMuted by viewModel.sfxMuted.collectAsStateWithLifecycle()
     val bgmMuted by viewModel.bgmMuted.collectAsStateWithLifecycle()
     val lastShiftReward by viewModel.lastShiftReward.collectAsStateWithLifecycle()
@@ -137,8 +154,22 @@ fun GameScreen(viewModel: KitchenViewModel) {
     val messages by viewModel.chatMessages.collectAsStateWithLifecycle()
     val activeRoom by viewModel.activeRoom.collectAsStateWithLifecycle()
 
-    LaunchedEffect(pauseOpen, guideOpen, hud.isSoloMode, hud.shiftEnded) {
-        viewModel.gameplayPaused = hud.isSoloMode && !hud.shiftEnded && (pauseOpen || guideOpen)
+    LaunchedEffect(pauseOpen, settingsOpen, guideOpen, hud.isSoloMode, hud.shiftEnded) {
+        viewModel.gameplayPaused = hud.isSoloMode && !hud.shiftEnded && (pauseOpen || settingsOpen || guideOpen)
+    }
+
+    LaunchedEffect(activeSim, guideOpen) {
+        if (activeSim != null && !guideOpen && !hud.shiftEnded && hud.remainingSec >= activeSim.level.shiftSeconds - 2) {
+            kickoffText = "READY..."
+            viewModel.sfx.playCountdownTick(go = false)
+            delay(450)
+            kickoffText = "COOK!"
+            viewModel.sfx.playCountdownTick(go = true)
+            delay(900)
+            kickoffText = null
+        } else if (guideOpen) {
+            kickoffText = null
+        }
     }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
@@ -197,7 +228,12 @@ fun GameScreen(viewModel: KitchenViewModel) {
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 hud.orders.forEachIndexed { idx, ticket ->
-                    CompactOrderTicket(ticket = ticket, isFifoFront = (idx == 0))
+                    val readyMatch = hud.activeChefItem?.matchedRecipeId == ticket.recipe.id
+                    CompactOrderTicket(
+                        ticket = ticket,
+                        isFifoFront = (idx == 0),
+                        isReadyToServe = readyMatch
+                    )
                 }
             }
 
@@ -318,7 +354,7 @@ fun GameScreen(viewModel: KitchenViewModel) {
                 }
                 if (guideInfo != null) {
                     HudMiniIconButton(
-                        icon = Icons.Filled.MenuBook,
+                        icon = Icons.AutoMirrored.Filled.MenuBook,
                         bg = if (guideInfo.autoShowOnEntry) Color(0xFFD96B27) else Color(0xCC261712),
                         desc = "Kitchen recipe guide",
                         tag = "game_guide_button",
@@ -396,6 +432,7 @@ fun GameScreen(viewModel: KitchenViewModel) {
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 VirtualJoystick(
+                    scaleFactor = settings.joystickScale,
                     modifier = Modifier.testTag("virtual_joystick"),
                     onStickMoved = { dx, dy ->
                         viewModel.joyX = dx
@@ -457,7 +494,10 @@ fun GameScreen(viewModel: KitchenViewModel) {
                             color = BerryChef,
                             sizeDp = 48,
                             tag = "btn_swap_chef",
-                            onClick = { viewModel.onActionSwapChef() }
+                            onClick = {
+                                if (settings.hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                viewModel.onActionSwapChef()
+                            }
                         )
                     }
                     ArcadeCircleButton(
@@ -465,7 +505,10 @@ fun GameScreen(viewModel: KitchenViewModel) {
                         color = SkyChef,
                         sizeDp = 48,
                         tag = "btn_throw",
-                        onClick = { viewModel.onActionThrow() }
+                        onClick = {
+                            if (settings.hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            viewModel.onActionThrow()
+                        }
                     )
                     ArcadeCircleButton(
                         label = "DASH",
@@ -473,7 +516,10 @@ fun GameScreen(viewModel: KitchenViewModel) {
                         textColor = EspressoInk,
                         sizeDp = 48,
                         tag = "btn_dash",
-                        onClick = { viewModel.onActionDash() }
+                        onClick = {
+                            if (settings.hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            viewModel.onActionDash()
+                        }
                     )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Bottom) {
@@ -485,9 +531,10 @@ fun GameScreen(viewModel: KitchenViewModel) {
                         shadowElevation = 5.dp,
                         modifier = Modifier
                             .size(60.dp)
-                            .pointerInput(Unit) {
+                            .pointerInput(settings.hapticsEnabled) {
                                 detectTapGestures(
                                     onPress = {
+                                        if (settings.hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                         viewModel.chopHeld = true
                                         tryAwaitRelease()
                                         viewModel.chopHeld = false
@@ -511,7 +558,10 @@ fun GameScreen(viewModel: KitchenViewModel) {
                         color = FlameTerracotta,
                         sizeDp = 66,
                         tag = "btn_grab",
-                        onClick = { viewModel.onActionInteract() }
+                        onClick = {
+                            if (settings.hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            viewModel.onActionInteract()
+                        }
                     )
                 }
             }
@@ -579,6 +629,29 @@ fun GameScreen(viewModel: KitchenViewModel) {
             }
         }
 
+        // Non-blocking arcade kickoff flash
+        AnimatedVisibility(
+            visible = kickoffText != null && !guideOpen && !hud.shiftEnded,
+            enter = fadeIn() + scaleIn(initialScale = 0.72f),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.Center)
+        ) {
+            Surface(
+                color = FlameTerracotta,
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(3.dp, SaffronGold),
+                shadowElevation = 8.dp
+            ) {
+                Text(
+                    text = kickoffText ?: "",
+                    style = MaterialTheme.typography.displayMedium,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = Color.White,
+                    modifier = Modifier.padding(horizontal = 28.dp, vertical = 10.dp)
+                )
+            }
+        }
+
         // 3. Overcooked-Style Map Intro / Recipe Guide Overlay
         if (guideOpen && guideInfo != null && !hud.shiftEnded) {
             OvercookedRecipeGuideOverlay(
@@ -617,6 +690,16 @@ fun GameScreen(viewModel: KitchenViewModel) {
                             modifier = Modifier.fillMaxWidth(),
                             onClick = { pauseOpen = false }
                         )
+                        OvercookedTactileButton(
+                            text = "Kitchen Settings",
+                            color = BerryChef,
+                            tag = "pause_settings_button",
+                            modifier = Modifier.fillMaxWidth(),
+                            leadingContent = {
+                                Icon(Icons.Filled.Settings, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                            },
+                            onClick = { settingsOpen = true }
+                        )
                         if (guideInfo != null) {
                             OvercookedTactileButton(
                                 text = "Recipe & Map Guide",
@@ -654,7 +737,15 @@ fun GameScreen(viewModel: KitchenViewModel) {
             }
         }
 
-        // 4. End-of-Shift Results Overlay
+        if (settingsOpen && !hud.shiftEnded) {
+            KitchenSettingsDialog(
+                settings = settings,
+                onUpdate = { viewModel.updateSettings(it) },
+                onDismiss = { settingsOpen = false }
+            )
+        }
+
+        // 5. End-of-Shift Results Overlay
         if (hud.shiftEnded) {
             Box(
                 modifier = Modifier
@@ -664,7 +755,7 @@ fun GameScreen(viewModel: KitchenViewModel) {
             ) {
                 OvercookedPanel(
                     modifier = Modifier
-                        .widthIn(max = 440.dp)
+                        .widthIn(max = 460.dp)
                         .fillMaxWidth()
                 ) {
                     Column(
@@ -672,21 +763,45 @@ fun GameScreen(viewModel: KitchenViewModel) {
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text("TIME'S UP!", style = MaterialTheme.typography.headlineLarge, color = FlameTerracotta)
+                        Text(
+                            text = if (hud.earnedStars > 0) "SERVICE COMPLETE!" else "TIME'S UP!",
+                            style = MaterialTheme.typography.headlineLarge,
+                            color = if (hud.earnedStars > 0) BasilGreen else FlameTerracotta
+                        )
                         Text(hud.levelTitle, style = MaterialTheme.typography.titleMedium, color = EspressoInk)
 
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             repeat(3) { idx ->
+                                val earned = idx < hud.earnedStars
+                                val starScale by animateFloatAsState(
+                                    targetValue = if (earned) 1.15f else 0.92f,
+                                    animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
+                                    label = "starScale_$idx"
+                                )
                                 Icon(
-                                    imageVector = if (idx < hud.earnedStars) Icons.Filled.Star else Icons.Outlined.StarOutline,
+                                    imageVector = if (earned) Icons.Filled.Star else Icons.Outlined.StarOutline,
                                     contentDescription = null,
-                                    tint = if (idx < hud.earnedStars) SaffronGold else CocoaMuted,
-                                    modifier = Modifier.size(40.dp)
+                                    tint = if (earned) SaffronGold else CocoaMuted,
+                                    modifier = Modifier
+                                        .size(42.dp)
+                                        .graphicsLayer {
+                                            scaleX = starScale
+                                            scaleY = starScale
+                                        }
                                 )
                             }
                         }
 
-                        Text("Score: ${hud.score} • Served: ${hud.ordersServed} • Missed: ${hud.ordersFailed}", style = MaterialTheme.typography.titleMedium, color = EspressoInk)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            ResultStatTile("Score", "${hud.score}", FlameTerracotta, Modifier.weight(1f))
+                            ResultStatTile("Served", "${hud.ordersServed}", BasilGreen, Modifier.weight(1f))
+                            ResultStatTile("Speed Bonus", "+${hud.speedTipsEarned}", SaffronGold, Modifier.weight(1f))
+                            ResultStatTile("Max Combo", "${hud.peakCombo}x", SkyChef, Modifier.weight(1f))
+                            ResultStatTile("Missed/Burnt", "${hud.ordersFailed}/${hud.dishesBurnt}", CocoaMuted, Modifier.weight(1.1f))
+                        }
 
                         val coinsEarned = lastShiftReward?.coinsEarned ?: hud.coinsPreview
                         val gemsEarned = lastShiftReward?.gemsEarned ?: 0
@@ -770,7 +885,45 @@ fun GameScreen(viewModel: KitchenViewModel) {
 }
 
 @Composable
-private fun CompactOrderTicket(ticket: OrderTicket, isFifoFront: Boolean) {
+private fun ResultStatTile(
+    label: String,
+    value: String,
+    accent: Color,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = WarmCreamBg,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.2.dp, CocoaOutline.copy(alpha = 0.45f)),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.ExtraBold,
+                color = accent,
+                maxLines = 1
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = CocoaMuted,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun CompactOrderTicket(
+    ticket: OrderTicket,
+    isFifoFront: Boolean,
+    isReadyToServe: Boolean = false
+) {
     val ratio = (ticket.remainingSec / ticket.maxSec).coerceIn(0f, 1f)
     val barColor = when {
         ratio > 0.5f -> BasilGreen
@@ -779,9 +932,16 @@ private fun CompactOrderTicket(ticket: OrderTicket, isFifoFront: Boolean) {
     }
 
     Surface(
-        color = WarmCardLight,
+        color = if (isReadyToServe) Color(0xFFE7F9EC) else WarmCardLight,
         shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(if (isFifoFront) 2.dp else 1.5.dp, if (isFifoFront) SaffronGold else CocoaOutline),
+        border = BorderStroke(
+            width = if (isReadyToServe || isFifoFront) 2.2.dp else 1.5.dp,
+            color = when {
+                isReadyToServe -> BasilGreen
+                isFifoFront -> SaffronGold
+                else -> CocoaOutline
+            }
+        ),
         shadowElevation = 4.dp,
         modifier = Modifier.widthIn(min = 104.dp)
     ) {
@@ -796,13 +956,29 @@ private fun CompactOrderTicket(ticket: OrderTicket, isFifoFront: Boolean) {
                     .clip(RoundedCornerShape(2.dp))
             )
             Spacer(modifier = Modifier.height(3.dp))
-            Text(
-                text = ticket.recipe.name,
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.ExtraBold,
-                color = EspressoInk,
-                maxLines = 1
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = ticket.recipe.name,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = EspressoInk,
+                    maxLines = 1
+                )
+                if (isReadyToServe) {
+                    Surface(color = BasilGreen, shape = RoundedCornerShape(4.dp)) {
+                        Text(
+                            text = "SERVE!",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                        )
+                    }
+                }
+            }
             Spacer(modifier = Modifier.height(3.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                 ticket.recipe.requiredIngredients.forEach { spec ->
@@ -1091,15 +1267,18 @@ private fun ArcadeCircleButton(
 @Composable
 private fun VirtualJoystick(
     modifier: Modifier = Modifier,
+    scaleFactor: Float = 1.0f,
     onStickMoved: (Float, Float) -> Unit
 ) {
     var knobOffset by remember { mutableStateOf(Offset.Zero) }
-    val outerRadiusPx = 98f
+    val clampedScale = scaleFactor.coerceIn(0.85f, 1.25f)
+    val baseSize = (104f * clampedScale).dp
+    val outerRadiusPx = 98f * clampedScale
 
     Box(
         modifier = modifier
-            .size(104.dp)
-            .pointerInput(Unit) {
+            .size(baseSize)
+            .pointerInput(clampedScale) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     val center = Offset(size.width / 2f, size.height / 2f)

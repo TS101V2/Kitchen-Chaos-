@@ -35,7 +35,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -103,20 +102,8 @@ fun AuthScreen(onAuthSuccess: () -> Unit) {
                             .align(Alignment.BottomStart)
                             .padding(18.dp)
                     ) {
-                        Surface(
-                            color = SaffronGold,
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.5.dp, CocoaOutline)
-                        ) {
-                            Text(
-                                text = stringResource(R.string.sign_in_subtitle),
-                                style = MaterialTheme.typography.labelLarge,
-                                color = EspressoInk,
-                                fontWeight = FontWeight.ExtraBold,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(6.dp))
+                        KitchenChaosLogoBadge()
+                        Spacer(modifier = Modifier.height(8.dp))
                         Text(
                             text = stringResource(R.string.app_name),
                             style = MaterialTheme.typography.displayLarge,
@@ -154,12 +141,12 @@ fun AuthScreen(onAuthSuccess: () -> Unit) {
                     // 2x2 Feature Chips
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FeatureTile(Icons.Filled.SportsEsports, "16 3D Kitchens", Modifier.weight(1f))
+                            FeatureTile(Icons.Filled.SportsEsports, "24 3D Kitchens", Modifier.weight(1f))
                             FeatureTile(Icons.Filled.Groups, "4P Online Co-Op", Modifier.weight(1f))
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             FeatureTile(Icons.Filled.Mic, "Live Voice & Chat", Modifier.weight(1f))
-                            FeatureTile(Icons.Filled.Restaurant, "14 Tasty Recipes", Modifier.weight(1f))
+                            FeatureTile(Icons.Filled.Restaurant, "16 Tasty Recipes", Modifier.weight(1f))
                         }
                     }
 

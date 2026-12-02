@@ -1,15 +1,19 @@
 package com.example.ui
 
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
@@ -19,18 +23,34 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.LocalFireDepartment
+import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.MusicOff
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SoupKitchen
 import androidx.compose.material.icons.filled.Whatshot
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -42,18 +62,26 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.example.data.GameSettings
 import com.example.model.CookMethod
 import com.example.model.IngredientSpec
 import com.example.model.IngredientType
 import com.example.model.ItemPrepState
+import com.example.ui.theme.BasilGreen
 import com.example.ui.theme.BistroAwningCream
 import com.example.ui.theme.BistroAwningRed
+import com.example.ui.theme.CocoaMuted
 import com.example.ui.theme.CocoaOutline
 import com.example.ui.theme.EspressoInk
+import com.example.ui.theme.FlameTerracotta
+import com.example.ui.theme.SaffronGold
 import com.example.ui.theme.WarmCardLight
 import com.example.ui.theme.WarmCreamBg
 
@@ -111,6 +139,50 @@ fun OvercookedBackdrop(
 }
 
 @Composable
+fun KitchenChaosLogoBadge(modifier: Modifier = Modifier) {
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Surface(
+            color = SaffronGold,
+            shape = CircleShape,
+            border = BorderStroke(2.dp, CocoaOutline),
+            modifier = Modifier.size(36.dp)
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize().padding(4.dp)) {
+                val w = size.width
+                val h = size.height
+                // Mini chef toque over playful skillet silhouette
+                drawCircle(Color.White, radius = w * 0.24f, center = Offset(w * 0.50f, h * 0.28f))
+                drawCircle(Color.White, radius = w * 0.16f, center = Offset(w * 0.34f, h * 0.33f))
+                drawCircle(Color.White, radius = w * 0.16f, center = Offset(w * 0.66f, h * 0.33f))
+                drawRoundRect(
+                    color = FlameTerracotta,
+                    topLeft = Offset(w * 0.22f, h * 0.44f),
+                    size = Size(w * 0.56f, h * 0.38f),
+                    cornerRadius = CornerRadius(w * 0.18f, w * 0.18f)
+                )
+            }
+        }
+        Surface(
+            color = SaffronGold,
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(2.dp, CocoaOutline)
+        ) {
+            Text(
+                text = "CO-OP CULINARY PARTY",
+                style = MaterialTheme.typography.labelLarge,
+                color = EspressoInk,
+                fontWeight = FontWeight.ExtraBold,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+            )
+        }
+    }
+}
+
+@Composable
 fun OvercookedPanel(
     modifier: Modifier = Modifier,
     backgroundColor: Color = WarmCardLight,
@@ -140,6 +212,13 @@ fun OvercookedTactileButton(
     leadingContent: (@Composable () -> Unit)? = null,
     onClick: () -> Unit
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && enabled) 0.96f else 1f,
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "tactileButtonScale"
+    )
     val lipColor = Color(
         red = (color.red * 0.68f).coerceIn(0f, 1f),
         green = (color.green * 0.68f).coerceIn(0f, 1f),
@@ -151,14 +230,23 @@ fun OvercookedTactileButton(
 
     Box(
         modifier = mod
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .height(height)
             .defaultMinSize(minWidth = 76.dp)
             .clip(RoundedCornerShape(14.dp))
             .background(lipColor)
             .border(2.dp, CocoaOutline, RoundedCornerShape(14.dp))
-            .clickable(enabled = enabled, onClick = onClick)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                enabled = enabled,
+                onClick = onClick
+            )
             .drawBehind {
-                val lipPx = 4.dp.toPx()
+                val lipPx = if (pressed && enabled) 2.dp.toPx() else 4.dp.toPx()
                 drawRoundRect(
                     color = faceColor,
                     topLeft = Offset.Zero,
@@ -166,7 +254,7 @@ fun OvercookedTactileButton(
                     cornerRadius = CornerRadius(12.dp.toPx(), 12.dp.toPx())
                 )
             }
-            .padding(bottom = 4.dp),
+            .padding(bottom = if (pressed && enabled) 2.dp else 4.dp),
         contentAlignment = Alignment.Center
     ) {
         Row(
@@ -186,6 +274,199 @@ fun OvercookedTactileButton(
                 maxLines = 1
             )
         }
+    }
+}
+
+@Composable
+fun KitchenSettingsDialog(
+    settings: GameSettings,
+    onUpdate: (GameSettings) -> Unit,
+    onDismiss: () -> Unit
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        OvercookedPanel(
+            modifier = Modifier
+                .padding(horizontal = 24.dp, vertical = 14.dp)
+                .widthIn(max = 520.dp)
+                .fillMaxWidth()
+                .testTag("settings_dialog")
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(16.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Filled.Settings, contentDescription = null, tint = FlameTerracotta)
+                        Text(
+                            text = "Kitchen Settings",
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = EspressoInk,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("settings_close_icon")
+                    ) {
+                        Icon(Icons.Filled.Close, contentDescription = "Close settings", tint = EspressoInk)
+                    }
+                }
+
+                // SFX Volume + Mute
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    IconButton(
+                        onClick = { onUpdate(settings.copy(sfxMuted = !settings.sfxMuted)) },
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (settings.sfxMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
+                            contentDescription = "Toggle SFX mute",
+                            tint = if (settings.sfxMuted) MaterialTheme.colorScheme.error else EspressoInk
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Sound Effects (${(settings.sfxVolume * 100).toInt()}%)",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = EspressoInk
+                        )
+                        Slider(
+                            value = settings.sfxVolume,
+                            onValueChange = { onUpdate(settings.copy(sfxVolume = it, sfxMuted = false)) },
+                            colors = SliderDefaults.colors(thumbColor = FlameTerracotta, activeTrackColor = FlameTerracotta),
+                            modifier = Modifier.testTag("settings_sfx_slider")
+                        )
+                    }
+                }
+
+                // BGM Volume + Mute
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    IconButton(
+                        onClick = { onUpdate(settings.copy(bgmMuted = !settings.bgmMuted)) },
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (settings.bgmMuted) Icons.Filled.MusicOff else Icons.Filled.MusicNote,
+                            contentDescription = "Toggle music mute",
+                            tint = if (settings.bgmMuted) MaterialTheme.colorScheme.error else EspressoInk
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Background Music (${(settings.bgmVolume * 100).toInt()}%)",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = EspressoInk
+                        )
+                        Slider(
+                            value = settings.bgmVolume,
+                            onValueChange = { onUpdate(settings.copy(bgmVolume = it, bgmMuted = false)) },
+                            colors = SliderDefaults.colors(thumbColor = SaffronGold, activeTrackColor = SaffronGold),
+                            modifier = Modifier.testTag("settings_bgm_slider")
+                        )
+                    }
+                }
+
+                // Virtual Joystick Scale
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = "Joystick Size (${(settings.joystickScale * 100).toInt()}%)",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = EspressoInk
+                    )
+                    Slider(
+                        value = settings.joystickScale,
+                        onValueChange = { onUpdate(settings.copy(joystickScale = it)) },
+                        valueRange = 0.85f..1.25f,
+                        colors = SliderDefaults.colors(thumbColor = BasilGreen, activeTrackColor = BasilGreen),
+                        modifier = Modifier.testTag("settings_joystick_slider")
+                    )
+                }
+
+                // Toggles
+                SettingSwitchRow(
+                    title = "Haptic Feedback",
+                    subtitle = "Tactile pulse on grab, chop, dash & serve",
+                    checked = settings.hapticsEnabled,
+                    tag = "settings_haptics_switch",
+                    onCheckedChange = { onUpdate(settings.copy(hapticsEnabled = it)) }
+                )
+                SettingSwitchRow(
+                    title = "Camera Shake",
+                    subtitle = "Screen rumble on fires & stage hazards",
+                    checked = settings.cameraShakeEnabled,
+                    tag = "settings_shake_switch",
+                    onCheckedChange = { onUpdate(settings.copy(cameraShakeEnabled = it)) }
+                )
+                SettingSwitchRow(
+                    title = "Solo Sous-Chef Auto-Assist",
+                    subtitle = "Idle solo partner automatically chops nearby items",
+                    checked = settings.sousChefAutoAssist,
+                    tag = "settings_assist_switch",
+                    onCheckedChange = { onUpdate(settings.copy(sousChefAutoAssist = it)) }
+                )
+
+                OvercookedTactileButton(
+                    text = "Done",
+                    color = BasilGreen,
+                    tag = "settings_close_button",
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = onDismiss
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    tag: String,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 48.dp)
+            .clickable { onCheckedChange(!checked) }
+            .padding(vertical = 2.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+            Text(text = title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = EspressoInk)
+            Text(text = subtitle, style = MaterialTheme.typography.labelSmall, color = CocoaMuted)
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = BasilGreen),
+            modifier = Modifier.testTag(tag)
+        )
     }
 }
 
@@ -275,7 +556,6 @@ fun IngredientIconBadge(
                 }
             }
         }
-        // Prep indicator dot in top-right corner
         if (spec.state == ItemPrepState.CHOPPED || spec.state == ItemPrepState.COOKED) {
             Box(
                 modifier = Modifier

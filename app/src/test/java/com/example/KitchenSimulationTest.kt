@@ -359,4 +359,148 @@ class KitchenSimulationTest {
         assertTrue(BgmTrack.RESULTS_DEFEAT in all)
         assertEquals(BgmTrack.WORLD_SUSHI, BgmTrack.forWorldTheme(com.example.model.WorldTheme.SUSHI_HARBOUR))
     }
+
+    @Test
+    fun `predictThrowLanding returns bounded forward landing spot only for throwable ingredients`() {
+        val level = LevelCatalog.levels.first()
+        val sim = KitchenSimulation(
+            level = level,
+            isSoloMode = true,
+            isHostAuthoritative = true,
+            localChefId = "p1",
+            sfx = SoundEffectsEngine().apply { muted = true }
+        )
+        sim.initSoloChefs("P1", ChefSkin.CLASSIC_TOQUE)
+        val chef = sim.getLocalChef()!!
+
+        // Empty hands or holding plate -> null reticle
+        assertEquals(null, sim.predictThrowLanding(chef))
+        chef.holdingItem = HeldItem(ItemKind.PLATE)
+        assertEquals(null, sim.predictThrowLanding(chef))
+
+        // Holding ingredient -> bounded coordinates ahead of chef along +Z facing
+        chef.x = 5.5f
+        chef.z = 3.5f
+        chef.facingYaw = 0f
+        chef.holdingItem = HeldItem(
+            kind = ItemKind.INGREDIENT,
+            ingredient = IngredientSpec(IngredientType.TOMATO, ItemPrepState.RAW)
+        )
+        val target = sim.predictThrowLanding(chef)
+        assertNotNull(target)
+        val (lx, lz) = target!!
+        assertTrue("Predicted X out of bounds: $lx", lx in 0f..level.width.toFloat())
+        assertTrue("Predicted Z out of bounds: $lz", lz in 0f..level.height.toFloat())
+        assertTrue("Expected landing ahead in +Z from 3.5, got $lz", lz > chef.z)
+    }
+
+    @Test
+    fun `early serve grants speed tip bonus and updates peakCombo`() {
+        val level = LevelCatalog.levels.first()
+        val sim = KitchenSimulation(
+            level = level,
+            isSoloMode = true,
+            isHostAuthoritative = true,
+            localChefId = "p1",
+            sfx = SoundEffectsEngine().apply { muted = true }
+        )
+        sim.initSoloChefs("P1", ChefSkin.CLASSIC_TOQUE)
+        val firstOrder = sim.orders.first()
+        firstOrder.remainingSec = firstOrder.maxSec * 0.90f // Fresh order (> 55%)
+
+        val servingCell = (0 until level.height).flatMap { z ->
+            (0 until level.width).map { x -> sim.grid[z][x] }
+        }.first { it.type == StationType.SERVING_WINDOW }
+        val chef = sim.getLocalChef()!!
+        chef.x = servingCell.x + 0.5f
+        chef.z = servingCell.z - 0.8f
+        chef.facingYaw = 0f
+        chef.holdingItem = HeldItem(
+            kind = ItemKind.PLATE,
+            contents = firstOrder.recipe.requiredIngredients,
+            matchedRecipeId = firstOrder.recipe.id
+        )
+
+        sim.triggerLocalInteract()
+        val hud = sim.buildHudState()
+        assertEquals(1, hud.ordersServed)
+        assertEquals(10, hud.speedTipsEarned)
+        assertTrue(hud.peakCombo >= 1)
+    }
+
+    @Test
+    fun `cooked food in pot triggers burn warning before igniting stove fire`() {
+        val soupLevel = LevelCatalog.levels.first { it.id == "w1_l2" }
+        val sim = KitchenSimulation(
+            level = soupLevel,
+            isSoloMode = true,
+            isHostAuthoritative = true,
+            localChefId = "p1",
+            sfx = SoundEffectsEngine().apply { muted = true }
+        )
+        sim.initSoloChefs("P1", ChefSkin.CLASSIC_TOQUE)
+        sim.prepTimerPaused = false
+
+        val potCell = (0 until soupLevel.height).flatMap { z ->
+            (0 until soupLevel.width).map { x -> sim.grid[z][x] }
+        }.first { it.type == StationType.STOVE_POT }
+
+        // Place already-cooked onion soup inside pot and verify burnWarned triggers before fire
+        potCell.item = HeldItem(
+            kind = ItemKind.POT,
+            contents = listOf(
+                IngredientSpec(IngredientType.ONION, ItemPrepState.COOKED),
+                IngredientSpec(IngredientType.ONION, ItemPrepState.COOKED),
+                IngredientSpec(IngredientType.ONION, ItemPrepState.COOKED)
+            ),
+            cookProgress = 1f
+        )
+
+        var sawWarningBeforeFire = false
+        repeat(400) {
+            sim.update(0.05f, 0f, 0f, false)
+            if (potCell.burnWarned && !potCell.onFire) {
+                sawWarningBeforeFire = true
+            }
+            if (potCell.onFire) return@repeat
+        }
+
+        assertTrue("Expected burnWarned alarm before fire started", sawWarningBeforeFire)
+        assertTrue("Expected pot cell to ignite when left unattended", potCell.onFire)
+        assertEquals(1, sim.dishesBurnt)
+    }
+
+    @Test
+    fun `opt-in sous chef auto assist chops raw item on nearby chopping board`() {
+        val level = LevelCatalog.levels.first()
+        val sim = KitchenSimulation(
+            level = level,
+            isSoloMode = true,
+            isHostAuthoritative = true,
+            localChefId = "p1",
+            sfx = SoundEffectsEngine().apply { muted = true }
+        )
+        sim.initSoloChefs("P1", ChefSkin.CLASSIC_TOQUE)
+        sim.autoAssistEnabled = true
+
+        val boardCell = (0 until level.height).flatMap { z ->
+            (0 until level.width).map { x -> sim.grid[z][x] }
+        }.first { it.type == StationType.CHOPPING_BOARD }
+
+        boardCell.item = HeldItem(
+            kind = ItemKind.INGREDIENT,
+            ingredient = IngredientSpec(IngredientType.LETTUCE, ItemPrepState.RAW)
+        )
+        val buddy = sim.chefs[1]
+        buddy.holdingItem = null
+        buddy.x = boardCell.x + 0.5f
+        buddy.z = boardCell.z + 1.1f
+
+        repeat(100) {
+            sim.update(0.05f, 0f, 0f, false)
+        }
+
+        assertEquals(ItemPrepState.CHOPPED, boardCell.item?.ingredient?.state)
+    }
 }
+
