@@ -25,6 +25,8 @@ jobs:
     env:
       # Becomes "true" once the KEYSTORE_BASE64 repository secret is configured
       RELEASE_SECRETS_SET: ${{ secrets.KEYSTORE_BASE64 != '' }}
+      # Optional: base64 of a consistent debug.keystore so debug APKs keep one SHA-1 for Google Sign-In
+      DEBUG_KEYSTORE_SET: ${{ secrets.DEBUG_KEYSTORE_BASE64 != '' }}
       # Becomes "true" if you add a GEMINI_API_KEY repository secret (optional)
       AI_KEY_SET: ${{ secrets.GEMINI_API_KEY != '' }}
       # Becomes "true" once you add the GOOGLE_SERVICES_JSON_BASE64 repository secret
@@ -49,8 +51,15 @@ jobs:
           gradle-version: '9.3.1'
 
       # app/build.gradle.kts expects ${rootDir}/debug.keystore with the standard
-      # Android debug credentials, but the file is not committed. Generate it on the fly.
+      # Android debug credentials. Reuse DEBUG_KEYSTORE_BASE64 if set so Google Sign-In SHA-1 stays constant.
+      - name: Decode debug keystore
+        if: ${{ env.DEBUG_KEYSTORE_SET == 'true' }}
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: echo "$DEBUG_KEYSTORE_BASE64" | base64 --decode > debug.keystore
+
       - name: Generate debug keystore
+        if: ${{ env.DEBUG_KEYSTORE_SET != 'true' }}
         run: |
           keytool -genkeypair -v \
             -keystore debug.keystore \
@@ -136,6 +145,28 @@ jobs:
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: gradle assembleRelease -PVERSION_CODE="${APP_VERSION_CODE}" -PVERSION_NAME="${APP_VERSION_NAME}"
+
+      - name: Print APK signing fingerprints for Firebase Google Sign-In
+        env:
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+        run: |
+          {
+            echo "### Android Signing Fingerprints (for Firebase Console)"
+            echo "Register the SHA-1 below in **Firebase Console -> Project Settings -> Android app (`com.aistudio.kitchenchaos.vkrxmw`)** so Google Sign-In works in GitHub APKs:"
+            echo ""
+            echo "**Debug Keystore (`debug.keystore`):**"
+            echo '```'
+            keytool -list -v -keystore debug.keystore -alias androiddebugkey -storepass android -keypass android | grep -E "SHA1:|SHA256:"
+            echo '```'
+            if [ -f my-upload-key.jks ]; then
+              echo ""
+              echo "**Release Keystore (`my-upload-key.jks`):**"
+              echo '```'
+              keytool -list -v -keystore my-upload-key.jks -alias upload -storepass "$STORE_PASSWORD" | grep -E "SHA1:|SHA256:" || true
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_STEP_SUMMARY"
 
       - name: Upload debug APK artifact
         uses: actions/upload-artifact@v4

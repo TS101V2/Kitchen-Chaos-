@@ -1,5 +1,8 @@
 package com.example.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -16,8 +19,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Restaurant
@@ -27,6 +33,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -40,12 +47,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import com.example.R
+import com.example.data.getAppSigningSha1
 import com.example.data.onGoogleSignInClicked
 import com.example.ui.theme.BasilGreen
 import com.example.ui.theme.CocoaMuted
@@ -66,8 +75,10 @@ fun AuthScreen(
     val credentialManager = remember(context) {
         runCatching { CredentialManager.create(context) }.getOrNull()
     }
+    val signingSha1 = remember(context) { getAppSigningSha1(context) }
     var isLoading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var shaCopied by remember { mutableStateOf(false) }
 
     OvercookedBackdrop {
         Row(
@@ -128,10 +139,11 @@ fun AuthScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
                         .padding(18.dp),
-                    verticalArrangement = Arrangement.SpaceBetween
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
                             text = "Fire up the stoves!",
                             style = MaterialTheme.typography.headlineMedium,
@@ -164,16 +176,49 @@ fun AuthScreen(
                         Surface(
                             color = MaterialTheme.colorScheme.error.copy(alpha = 0.14f),
                             shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.fillMaxWidth()
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("auth_error_banner")
                         ) {
-                            Text(
-                                text = errorMessage ?: "",
-                                color = MaterialTheme.colorScheme.error,
-                                style = MaterialTheme.typography.labelSmall,
-                                modifier = Modifier.padding(8.dp)
-                            )
+                            Column(
+                                modifier = Modifier.padding(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = errorMessage ?: "",
+                                    color = MaterialTheme.colorScheme.error,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                                if (!signingSha1.isNullOrBlank()) {
+                                    TextButton(
+                                        onClick = {
+                                            runCatching {
+                                                val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                cb?.setPrimaryClip(ClipData.newPlainText("Kitchen Chaos SHA-1", signingSha1))
+                                                shaCopied = true
+                                            }
+                                        },
+                                        modifier = Modifier.testTag("auth_copy_sha1_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.ContentCopy,
+                                            contentDescription = "Copy SHA-1",
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = if (shaCopied) "SHA-1 Copied!" else "Copy APK SHA-1",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
+
+                    Spacer(modifier = Modifier.weight(1f, fill = false))
 
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (!firebaseReady && onPlayOffline != null) {
@@ -191,7 +236,7 @@ fun AuthScreen(
                             color = if (firebaseReady) FlameTerracotta else SaffronGold,
                             textColor = if (firebaseReady) Color.White else EspressoInk,
                             enabled = !isLoading,
-                            height = if (firebaseReady) 52.dp else 44.dp,
+                            height = if (firebaseReady) 50.dp else 44.dp,
                             tag = "google_sign_in_button",
                             modifier = Modifier.fillMaxWidth(),
                             leadingContent = if (isLoading) {
@@ -210,6 +255,7 @@ fun AuthScreen(
                                     return@OvercookedTactileButton
                                 }
                                 errorMessage = null
+                                shaCopied = false
                                 isLoading = true
                                 onGoogleSignInClicked(
                                     context = context,
@@ -223,12 +269,25 @@ fun AuthScreen(
                                         errorMessage = msg
                                     },
                                     scope = scope,
-                                    onAuthCancelled = {
+                                    onAuthCancelled = { diagnostic ->
                                         isLoading = false
+                                        errorMessage = diagnostic
+                                            ?: "Google Sign-In was cancelled. Try again or tap Play Solo Offline."
                                     }
                                 )
                             }
                         )
+                        if (firebaseReady && onPlayOffline != null) {
+                            OvercookedTactileButton(
+                                text = "Play Solo Offline",
+                                color = WarmCreamBg,
+                                textColor = EspressoInk,
+                                height = 42.dp,
+                                tag = "offline_solo_button",
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = onPlayOffline
+                            )
+                        }
                     }
                 }
             }

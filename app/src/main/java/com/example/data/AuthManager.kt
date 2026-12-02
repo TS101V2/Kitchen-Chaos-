@@ -2,12 +2,17 @@ package com.example.data
 
 import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.PackageManager
+import android.os.Build
 import android.util.Log
 import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialException
+import androidx.credentials.exceptions.NoCredentialException
 import com.example.R
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
@@ -21,6 +26,7 @@ import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -29,6 +35,35 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import java.security.MessageDigest
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+@Suppress("DEPRECATION")
+fun getAppSigningSha1(context: Context): String? = runCatching {
+    val pm = context.packageManager ?: return null
+    val pkg = context.packageName ?: return null
+    val certBytes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        val info = pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES)
+        val signingInfo = info.signingInfo ?: return null
+        val signers = if (signingInfo.hasMultipleSigners()) {
+            signingInfo.apkContentsSigners
+        } else {
+            signingInfo.signingCertificateHistory
+        }
+        signers?.firstOrNull()?.toByteArray()
+    } else {
+        val info = pm.getPackageInfo(pkg, PackageManager.GET_SIGNATURES)
+        info.signatures?.firstOrNull()?.toByteArray()
+    } ?: return null
+
+    val digest = MessageDigest.getInstance("SHA-1").digest(certBytes)
+    digest.joinToString(":") { byte -> "%02X".format(byte) }
+}.getOrNull()
 
 fun isFirebaseConfigured(context: Context): Boolean {
     val appCtx = context.applicationContext ?: context
@@ -73,6 +108,7 @@ fun safeAuthStateFlow(context: Context): Flow<FirebaseUser?> {
 }
 
 fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
+    trySend(currentUser)
     val listener = FirebaseAuth.AuthStateListener { auth ->
         trySend(auth.currentUser)
     }
@@ -111,18 +147,19 @@ fun attemptAutoSignIn(
         .build()
     scope.launch {
         try {
-            val cred = credentialManager.getCredential(context, request).credential
+            val hostContext = context.findActivity() ?: context
+            val cred = credentialManager.getCredential(hostContext, request).credential
             if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                 val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
                 Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
-                onAuthSuccess()
+                withContext(Dispatchers.Main) { onAuthSuccess() }
             } else {
-                onUnauthenticated()
+                withContext(Dispatchers.Main) { onUnauthenticated() }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            onUnauthenticated()
+            withContext(Dispatchers.Main) { onUnauthenticated() }
         }
     }
 }
@@ -130,10 +167,10 @@ fun attemptAutoSignIn(
 fun onGoogleSignInClicked(
     context: Context,
     credentialManager: CredentialManager,
-    onAuthSuccess: () -> Unit,
+    onAuthSuccess: (FirebaseUser?) -> Unit,
     onAuthError: (String) -> Unit,
     scope: CoroutineScope,
-    onAuthCancelled: () -> Unit = {}
+    onAuthCancelled: (String?) -> Unit = {}
 ) {
     if (!isFirebaseConfigured(context)) {
         onAuthError("Firebase is not configured in this APK. Add GOOGLE_SERVICES_JSON_BASE64 in GitHub Secrets for Google Sign-In & Co-Op, or tap Play Solo Offline.")
@@ -150,24 +187,55 @@ fun onGoogleSignInClicked(
         .addCredentialOption(signInOption)
         .build()
     scope.launch {
+        val sha1 = getAppSigningSha1(context)
         try {
-            val activityContext = context as? Activity ?: context
+            val activityContext = context.findActivity() ?: context
             val cred = credentialManager.getCredential(activityContext, request).credential
             if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                 val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
-                Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
-                onAuthSuccess()
+                val authResult = Firebase.auth
+                    .signInWithCredential(GoogleAuthProvider.getCredential(token, null))
+                    .await()
+                val signedInUser = authResult.user ?: Firebase.auth.currentUser
+                withContext(Dispatchers.Main) { onAuthSuccess(signedInUser) }
             } else {
-                onAuthError("Unexpected credential type returned")
+                withContext(Dispatchers.Main) {
+                    onAuthError("Unexpected credential type returned (${cred.type}).")
+                }
             }
         } catch (e: GetCredentialCancellationException) {
-            Log.w("Auth", "Google Sign-In flow cancelled or dismissed: ${e.message}", e)
-            onAuthCancelled()
+            Log.w(
+                "Auth",
+                "Google Sign-In cancelled or rejected by Play Services (SHA-1=${sha1 ?: "unknown"}): ${e.errorMessage ?: e.message}",
+                e
+            )
+            val diagnostic = buildString {
+                append("Sign-in was cancelled. If you picked a Google account and returned here, this APK's signing SHA-1 is not registered in Firebase Console")
+                if (!sha1.isNullOrBlank()) {
+                    append(" (SHA-1: $sha1)")
+                }
+                append(".")
+            }
+            withContext(Dispatchers.Main) { onAuthCancelled(diagnostic) }
+        } catch (e: NoCredentialException) {
+            Log.w("Auth", "No Google credentials found (SHA-1=${sha1 ?: "unknown"}): ${e.message}", e)
+            withContext(Dispatchers.Main) {
+                onAuthError(
+                    "No Google account available for sign-in on this device, or this APK's SHA-1 is not linked in Firebase. You can also tap Play Solo Offline."
+                )
+            }
+        } catch (e: GetCredentialException) {
+            Log.e("Auth", "Credential Manager error (SHA-1=${sha1 ?: "unknown"}): ${e.type} - ${e.message}", e)
+            withContext(Dispatchers.Main) {
+                onAuthError(e.errorMessage?.toString()?.ifBlank { null } ?: e.localizedMessage ?: "Google Sign-In failed (${e.type}).")
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e("Auth", "Google Sign-In failed", e)
-            onAuthError(e.localizedMessage ?: "Sign in failed")
+            Log.e("Auth", "Firebase signInWithCredential failed", e)
+            withContext(Dispatchers.Main) {
+                onAuthError(e.localizedMessage ?: "Firebase Sign-In failed.")
+            }
         }
     }
 }
@@ -188,7 +256,7 @@ fun signOut(
                 if (context == null || isFirebaseConfigured(context)) {
                     runCatching { Firebase.auth.signOut() }
                 }
-                onSignOutComplete()
+                withContext(Dispatchers.Main) { onSignOutComplete() }
             }
         }
     }

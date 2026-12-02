@@ -90,6 +90,7 @@ fun AppContent() {
 
     var autoSignInAttempted by remember { mutableStateOf(false) }
     var offlineSoloSession by rememberSaveable { mutableStateOf(false) }
+    var signedInUserFallback by remember { mutableStateOf(safeCurrentFirebaseUser(context)) }
 
     LaunchedEffect(firebaseReady) {
         val cm = credentialManager ?: return@LaunchedEffect
@@ -98,18 +99,22 @@ fun AppContent() {
             attemptAutoSignIn(
                 context = context,
                 credentialManager = cm,
-                onAuthSuccess = {},
+                onAuthSuccess = {
+                    signedInUserFallback = safeCurrentFirebaseUser(context)
+                },
                 onUnauthenticated = {},
                 scope = scope
             )
         }
     }
 
-    val user = currentUser
+    val user = currentUser ?: signedInUserFallback
     if (user == null && !offlineSoloSession) {
         AuthScreen(
             firebaseReady = firebaseReady,
-            onAuthSuccess = {},
+            onAuthSuccess = {
+                signedInUserFallback = safeCurrentFirebaseUser(context)
+            },
             onPlayOffline = { offlineSoloSession = true }
         )
     } else {
@@ -147,6 +152,7 @@ fun AppContent() {
                     onSignOut = {
                         viewModel.voiceChat.release()
                         offlineSoloSession = false
+                        signedInUserFallback = null
                         val cm = credentialManager
                         if (cm != null && firebaseReady) {
                             signOut(credentialManager = cm, scope = scope, context = context)
