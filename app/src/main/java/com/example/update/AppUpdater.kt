@@ -129,10 +129,21 @@ object GitHubReleaseClient {
     private const val CONNECT_TIMEOUT_MS = 7000
     private const val READ_TIMEOUT_MS = 8000
 
+    var testJsonFetcher: ((String) -> String?)? = null
+
     suspend fun fetchLatest(owner: String, repo: String): GitHubReleaseMetadata? =
         withContext(Dispatchers.IO) {
             val safeOwner = owner.trim().ifBlank { BuildConfig.GITHUB_OWNER }
             val safeRepo = repo.trim().ifBlank { BuildConfig.GITHUB_REPO }
+
+            val mockFetcher = testJsonFetcher
+            if (mockFetcher != null) {
+                val raw = mockFetcher("https://api.github.com/repos/$safeOwner/$safeRepo/releases/latest")
+                if (raw != null) {
+                    val obj = runCatching { JSONObject(raw) }.getOrNull()
+                    if (obj != null) return@withContext parseReleaseJson(obj, safeOwner, safeRepo)
+                }
+            }
 
             // 1. Official /releases/latest endpoint
             val latestJson = requestJsonObject("https://api.github.com/repos/$safeOwner/$safeRepo/releases/latest")
