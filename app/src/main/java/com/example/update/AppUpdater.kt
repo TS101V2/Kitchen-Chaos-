@@ -89,11 +89,9 @@ object VersionComparator {
 
     fun parseNumericSegments(raw: String): List<Int> {
         val core = normalizeVersionName(raw).substringBefore("-")
-        val segments = core.split(".").mapNotNull { part ->
-            val digits = part.takeWhile { it.isDigit() }
-            digits.toIntOrNull()
-        }
-        return if (segments.isEmpty()) listOf(0) else segments.take(4)
+        return core.split(".").mapNotNull { part ->
+            part.trim().toIntOrNull()
+        }.ifEmpty { listOf(0) }
     }
 
     fun compareVersions(a: String, b: String): Int {

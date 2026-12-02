@@ -484,7 +484,10 @@ class KitchenRepository(
             emitAll(
                 firestore.collection("rooms").document(roomCode).collection("gameState").document("current")
                     .snapshots()
-                    .map { it.toObject(RoomGameState::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+                    .map { snap ->
+                        if (!snap.exists()) null
+                        else snap.toObject(RoomGameState::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    }
                     .logFirestoreErrors(uid, OperationType.GET, path)
             )
         }
