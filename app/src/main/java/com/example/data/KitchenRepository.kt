@@ -8,6 +8,7 @@ import com.example.model.LevelProgress
 import com.example.model.MultiplayerRoom
 import com.example.model.RoomGameState
 import com.example.model.RoomPlayer
+import com.example.model.RoomSignaling
 import com.example.model.ShiftRewardSummary
 import com.example.model.UserProfile
 import com.example.model.VoicePacket
@@ -923,6 +924,226 @@ class KitchenRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun sendHeartbeat(roomCode: String): Result<Unit> {
+        var path = "rooms/$roomCode"
+        return try {
+            val firestore = requireDb()
+            val uid = requireUserId()
+            val roomRef = firestore.collection("rooms").document(roomCode)
+            path = roomRef.path
+            roomRef.update("updatedAt", FieldValue.serverTimestamp()).await()
+            val playerRef = roomRef.collection("players").document(uid)
+            playerRef.update("updatedAt", FieldValue.serverTimestamp()).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // WEBRTC DIRECT P2P SIGNALING (OFFER / ANSWER / CANDIDATES)
+    // ------------------------------------------------------------------------
+
+    fun observeSignalingForPeer(roomCode: String, peerId: String): Flow<RoomSignaling?> {
+        val firestore = db ?: return flowOf(null)
+        return flow {
+            val uid = requireUserId()
+            val path = "rooms/$roomCode/signaling/$peerId"
+            emitAll(
+                firestore.collection("rooms").document(roomCode)
+                    .collection("signaling").document(peerId)
+                    .snapshots()
+                    .map { it.toObject(RoomSignaling::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+                    .logFirestoreErrors(uid, OperationType.GET, path)
+            )
+        }
+    }
+
+    fun observeAllSignalingForRoom(roomCode: String): Flow<List<RoomSignaling>> {
+        val firestore = db ?: return flowOf(emptyList())
+        return flow {
+            val uid = requireUserId()
+            val path = "rooms/$roomCode/signaling"
+            emitAll(
+                firestore.collection("rooms").document(roomCode)
+                    .collection("signaling")
+                    .snapshots()
+                    .map { snap ->
+                        snap.toObjects(RoomSignaling::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    }
+                    .logFirestoreErrors(uid, OperationType.LIST, path)
+            )
+        }
+    }
+
+    suspend fun publishSignalingOffer(
+        roomCode: String,
+        peerId: String,
+        hostId: String,
+        offerSdp: String,
+        memberUids: List<String>
+    ): Result<Unit> {
+        var path = "rooms/$roomCode/signaling/$peerId"
+        return try {
+            val firestore = requireDb()
+            requireUserId()
+            val docRef = firestore.collection("rooms").document(roomCode).collection("signaling").document(peerId)
+            path = docRef.path
+            docRef.set(
+                mapOf(
+                    "peerId" to peerId,
+                    "hostId" to hostId,
+                    "offer" to offerSdp.take(65000),
+                    "status" to "offering",
+                    "hostCandidates" to emptyList<String>(),
+                    "clientCandidates" to emptyList<String>(),
+                    "memberUids" to memberUids,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun publishSignalingAnswer(
+        roomCode: String,
+        peerId: String,
+        answerSdp: String
+    ): Result<Unit> {
+        var path = "rooms/$roomCode/signaling/$peerId"
+        return try {
+            val firestore = requireDb()
+            requireUserId()
+            val docRef = firestore.collection("rooms").document(roomCode).collection("signaling").document(peerId)
+            path = docRef.path
+            docRef.update(
+                mapOf(
+                    "answer" to answerSdp.take(65000),
+                    "status" to "answering",
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun addClientCandidates(
+        roomCode: String,
+        peerId: String,
+        candidates: List<String>
+    ): Result<Unit> {
+        if (candidates.isEmpty()) return Result.success(Unit)
+        var path = "rooms/$roomCode/signaling/$peerId"
+        return try {
+            val firestore = requireDb()
+            requireUserId()
+            val docRef = firestore.collection("rooms").document(roomCode).collection("signaling").document(peerId)
+            path = docRef.path
+            docRef.update(
+                mapOf(
+                    "clientCandidates" to FieldValue.arrayUnion(*candidates.take(64).toTypedArray()),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun addHostCandidates(
+        roomCode: String,
+        peerId: String,
+        candidates: List<String>
+    ): Result<Unit> {
+        if (candidates.isEmpty()) return Result.success(Unit)
+        var path = "rooms/$roomCode/signaling/$peerId"
+        return try {
+            val firestore = requireDb()
+            requireUserId()
+            val docRef = firestore.collection("rooms").document(roomCode).collection("signaling").document(peerId)
+            path = docRef.path
+            docRef.update(
+                mapOf(
+                    "hostCandidates" to FieldValue.arrayUnion(*candidates.take(64).toTypedArray()),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateSignalingStatus(
+        roomCode: String,
+        peerId: String,
+        status: String
+    ): Result<Unit> {
+        var path = "rooms/$roomCode/signaling/$peerId"
+        return try {
+            val firestore = requireDb()
+            requireUserId()
+            val docRef = firestore.collection("rooms").document(roomCode).collection("signaling").document(peerId)
+            path = docRef.path
+            docRef.update(
+                mapOf(
+                    "status" to status,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun cleanupSignaling(roomCode: String): Result<Unit> {
+        var path = "rooms/$roomCode/signaling"
+        return try {
+            val firestore = requireDb()
+            requireUserId()
+            val colRef = firestore.collection("rooms").document(roomCode).collection("signaling")
+            path = colRef.path
+            val docs = colRef.get().await()
+            if (!docs.isEmpty) {
+                val batch = firestore.batch()
+                for (d in docs.documents) {
+                    batch.delete(d.reference)
+                }
+                batch.commit().await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
             Result.failure(e)
         }
     }

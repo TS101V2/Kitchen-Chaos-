@@ -139,6 +139,17 @@ service cloud.firestore {
              isValidMemberList(data.memberUids);
     }
 
+    function isValidSignaling(data) {
+      return data.peerId is string && data.peerId.size() >= 1 && data.peerId.size() <= 128 &&
+             data.hostId is string && data.hostId.size() >= 1 && data.hostId.size() <= 128 &&
+             (!('offer' in data) || (data.offer is string && data.offer.size() <= 65536)) &&
+             (!('answer' in data) || (data.answer is string && data.answer.size() <= 65536)) &&
+             (!('hostCandidates' in data) || (data.hostCandidates is list && data.hostCandidates.size() <= 64)) &&
+             (!('clientCandidates' in data) || (data.clientCandidates is list && data.clientCandidates.size() <= 64)) &&
+             data.status in ['idle', 'offering', 'answering', 'connected', 'failed', 'closed'] &&
+             isValidMemberList(data.memberUids);
+    }
+
     function isValidAppReleaseConfig(data) {
       return data.latestVersionCode is int && data.latestVersionCode >= 1 && data.latestVersionCode <= 1000000 &&
              data.minSupportedVersionCode is int && data.minSupportedVersionCode >= 1 && data.minSupportedVersionCode <= data.latestVersionCode &&
@@ -399,6 +410,48 @@ service cloud.firestore {
                          isValidRoomCode(roomCode) &&
                          stateId == 'current' &&
                          existing().hostId == request.auth.uid;
+      }
+
+      // 2e. WebRTC Direct P2P Signaling
+      match /signaling/{peerId} {
+        allow get, list: if isSignedIn() && isValidRoomCode(roomCode) && isValidId(peerId) &&
+                         (request.auth.uid == peerId ||
+                          (exists(/databases/$(database)/documents/rooms/$(roomCode)) &&
+                           get(/databases/$(database)/documents/rooms/$(roomCode)).data.hostId == request.auth.uid));
+
+        allow create: if isSignedIn() &&
+                         isValidRoomCode(roomCode) &&
+                         isValidId(peerId) &&
+                         (request.auth.uid == peerId ||
+                          (exists(/databases/$(database)/documents/rooms/$(roomCode)) &&
+                           get(/databases/$(database)/documents/rooms/$(roomCode)).data.hostId == request.auth.uid)) &&
+                         incoming().peerId == peerId &&
+                         request.auth.uid in incoming().memberUids &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                         isValidSignaling(incoming()) &&
+                         exists(/databases/$(database)/documents/rooms/$(roomCode)) &&
+                         request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids;
+
+        allow update: if isSignedIn() &&
+                         isValidRoomCode(roomCode) &&
+                         isValidId(peerId) &&
+                         (request.auth.uid == peerId ||
+                          (exists(/databases/$(database)/documents/rooms/$(roomCode)) &&
+                           get(/databases/$(database)/documents/rooms/$(roomCode)).data.hostId == request.auth.uid)) &&
+                         incoming().peerId == existing().peerId &&
+                         incoming().hostId == existing().hostId &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                         isValidSignaling(incoming()) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'offer', 'answer', 'hostCandidates', 'clientCandidates', 'status', 'memberUids', 'updatedAt'
+                         ]);
+
+        allow delete: if isSignedIn() &&
+                         isValidRoomCode(roomCode) &&
+                         isValidId(peerId) &&
+                         (request.auth.uid == peerId ||
+                          (exists(/databases/$(database)/documents/rooms/$(roomCode)) &&
+                           get(/databases/$(database)/documents/rooms/$(roomCode)).data.hostId == request.auth.uid));
       }
     }
 

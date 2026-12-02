@@ -176,3 +176,19 @@ data class AppReleaseConfig(
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
 
+@Keep
+@IgnoreExtraProperties
+data class RoomSignaling(
+    @DocumentId val id: String = "",
+    val peerId: String = "",
+    val hostId: String = "",
+    val offer: String = "",
+    val answer: String = "",
+    val hostCandidates: List<String> = emptyList(),
+    val clientCandidates: List<String> = emptyList(),
+    val status: String = "idle",
+    val memberUids: List<String> = emptyList(),
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+

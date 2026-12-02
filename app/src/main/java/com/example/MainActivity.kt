@@ -133,7 +133,8 @@ fun AppContent() {
                             initialDisplayName = displayName,
                             settingsPreferences = SettingsPreferences(app),
                             deviceProfile = DeviceCapabilityDetector.detect(app),
-                            updaterRepository = AppUpdaterRepository(app)
+                            updaterRepository = AppUpdaterRepository(app),
+                            applicationContext = app
                         )
                     }
                 }

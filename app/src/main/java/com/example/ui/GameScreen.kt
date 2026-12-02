@@ -158,6 +158,8 @@ fun GameScreen(viewModel: KitchenViewModel) {
     val lastShiftReward by viewModel.lastShiftReward.collectAsStateWithLifecycle()
     val micEnabled by viewModel.voiceChat.micEnabled.collectAsStateWithLifecycle()
     val messages by viewModel.chatMessages.collectAsStateWithLifecycle()
+    val netDiagnostics by viewModel.networkDiagnostics.collectAsStateWithLifecycle()
+    val p2pError by viewModel.directP2PFailedMessage.collectAsStateWithLifecycle()
     val activeRoom by viewModel.activeRoom.collectAsStateWithLifecycle()
 
     LaunchedEffect(pauseOpen, settingsOpen, guideOpen, hud.isSoloMode, hud.shiftEnded) {
@@ -364,6 +366,33 @@ fun GameScreen(viewModel: KitchenViewModel) {
                                     modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
                                 )
                             }
+                        }
+                    }
+                }
+
+                // WebRTC Direct P2P Status Pill
+                if (!hud.isSoloMode) {
+                    Surface(
+                        color = Color(0xE0261712),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.2.dp, if (netDiagnostics.isDirectConnected) BasilGreen else FlameTerracotta)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .background(if (netDiagnostics.isDirectConnected) BasilGreen else FlameTerracotta, CircleShape)
+                            )
+                            Text(
+                                text = if (netDiagnostics.isDirectConnected) "P2P ${netDiagnostics.rttMs}ms" else netDiagnostics.iceState,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White
+                            )
                         }
                     }
                 }
@@ -966,6 +995,30 @@ fun GameScreen(viewModel: KitchenViewModel) {
                     }
                 }
             }
+        if (p2pError != null) {
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { viewModel.dismissDirectP2PFailedDialog() },
+                title = {
+                    Text("Direct P2P Connectivity Note", fontWeight = FontWeight.ExtraBold, color = EspressoInk)
+                },
+                text = {
+                    Text(
+                        text = "${p2pError}\n\nKitchen Chaos uses player-hosted direct WebRTC networking via STUN without relying on continuous Firebase state streaming. If direct NAT traversal fails between your network and the host, try connecting over Wi-Fi or checking if UPnP is enabled on your router.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = EspressoInk
+                    )
+                },
+                confirmButton = {
+                    androidx.compose.material3.TextButton(onClick = { viewModel.retryDirectP2PConnection() }) {
+                        Text("Retry Direct P2P", color = FlameTerracotta, fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    androidx.compose.material3.TextButton(onClick = { viewModel.dismissDirectP2PFailedDialog() }) {
+                        Text("Dismiss", color = CocoaMuted)
+                    }
+                }
+            )
         }
     }
 }

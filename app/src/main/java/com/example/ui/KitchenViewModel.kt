@@ -32,6 +32,15 @@ import com.example.model.RoomPlayer
 import com.example.model.ShiftRewardSummary
 import com.example.model.UserProfile
 import com.example.model.VoicePacket
+import com.example.network.AndroidWebRtcAdapter
+import com.example.network.ConnectionDiagnostics
+import com.example.network.KitchenHostService
+import com.example.network.KitchenNetworkAdapter
+import com.example.network.LoopbackTestNetworkAdapter
+import com.example.network.PlayerActionPacket
+import com.example.network.PlayerInputPacket
+import com.example.network.WorldSnapshotPacket
+import org.json.JSONObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -76,12 +85,24 @@ class KitchenViewModel(
         isEmulatorOrWeakGpu = false,
         recommendedPreset = QualityPreset.HIGH
     ),
-    private val updaterRepository: AppUpdaterRepository? = null
+    private val updaterRepository: AppUpdaterRepository? = null,
+    val networkAdapter: KitchenNetworkAdapter? = null,
+    private val applicationContext: Context? = null
 ) : ViewModel() {
 
     val sfx = SoundEffectsEngine()
     val bgm = BackgroundMusicEngine()
     val voiceChat = VoiceChatManager()
+
+    val realNetworkAdapter: KitchenNetworkAdapter = networkAdapter
+        ?: (applicationContext?.let { AndroidWebRtcAdapter(it, repository, viewModelScope) }
+            ?: LoopbackTestNetworkAdapter(currentUserId))
+
+    private val _networkDiagnostics = MutableStateFlow(ConnectionDiagnostics())
+    val networkDiagnostics = _networkDiagnostics.asStateFlow()
+
+    private val _directP2PFailedMessage = MutableStateFlow<String?>(null)
+    val directP2PFailedMessage = _directP2PFailedMessage.asStateFlow()
 
     private val _currentScreen = MutableStateFlow(AppScreen.MENU)
     val currentScreen = _currentScreen.asStateFlow()
@@ -160,6 +181,7 @@ class KitchenViewModel(
     private var lastActionType = ""
     private var lastSyncedMemberUids: List<String> = emptyList()
     private var netSyncJob: Job? = null
+    private var heartbeatJob: Job? = null
     private var resultSavedForMatch = false
 
     init {
@@ -168,6 +190,22 @@ class KitchenViewModel(
         viewModelScope.launch {
             repository.ensureUserProfile(initialDisplayName).onFailure { err ->
                 _statusMessage.value = err.localizedMessage ?: "Failed to load chef profile"
+            }
+        }
+        viewModelScope.launch {
+            _activeRoomCode.collect { code ->
+                heartbeatJob?.cancel()
+                heartbeatJob = null
+                if (code != null) {
+                    heartbeatJob = viewModelScope.launch {
+                        while (isActive) {
+                            delay(12000L)
+                            repository.sendHeartbeat(code).onFailure { err ->
+                                Log.w(TAG, "Heartbeat error", err)
+                            }
+                        }
+                    }
+                }
             }
         }
         val updater = updaterRepository
@@ -821,6 +859,7 @@ class KitchenViewModel(
         if (room != null) {
             viewModelScope.launch {
                 repository.leaveOrCloseRoom(room)
+                repository.cleanupSignaling(room.roomCode)
             }
         }
     }
@@ -861,55 +900,109 @@ class KitchenViewModel(
             isHurryUp = false
         )
 
+        // Initialize WebRTC Direct P2P Networking
+        if (isHost) {
+            applicationContext?.let { ctx ->
+                KitchenHostService.start(ctx, room.roomCode, roomPlayers.value.size)
+            }
+            realNetworkAdapter.startHost(
+                roomCode = room.roomCode,
+                hostUid = currentUserId,
+                onClientConnected = { clientUid ->
+                    Log.d(TAG, "Direct P2P Client Connected: $clientUid")
+                    applicationContext?.let { ctx ->
+                        KitchenHostService.start(ctx, room.roomCode, roomPlayers.value.size)
+                    }
+                },
+                onClientDisconnected = { clientUid ->
+                    Log.d(TAG, "Direct P2P Client Disconnected: $clientUid")
+                },
+                onPacketReceived = { senderUid, packetJson, isReliable ->
+                    try {
+                        val json = JSONObject(packetJson)
+                        when (json.optString("t")) {
+                            PlayerInputPacket.TYPE -> {
+                                val input = PlayerInputPacket.fromJson(json)
+                                if (input != null) sim.receiveClientInput(input)
+                            }
+                            PlayerActionPacket.TYPE -> {
+                                val action = PlayerActionPacket.fromJson(json)
+                                if (action != null) sim.receiveClientAction(action)
+                            }
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Error handling client packet", e)
+                    }
+                },
+                onDiagnosticsUpdated = { d ->
+                    _networkDiagnostics.value = d
+                }
+            )
+        } else {
+            realNetworkAdapter.connectClient(
+                roomCode = room.roomCode,
+                clientUid = currentUserId,
+                hostUid = room.hostId,
+                onConnected = {
+                    Log.d(TAG, "Direct P2P Connected to Host: ${room.hostId}")
+                },
+                onDisconnected = { reason ->
+                    Log.w(TAG, "Direct P2P Disconnected from Host: $reason")
+                    _directP2PFailedMessage.value = reason
+                },
+                onPacketReceived = { senderUid, packetJson, isReliable ->
+                    try {
+                        val json = JSONObject(packetJson)
+                        if (json.optString("t") == WorldSnapshotPacket.TYPE) {
+                            val snap = WorldSnapshotPacket.fromJson(json)
+                            if (snap != null) sim.applyWorldSnapshot(snap)
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Error handling host snapshot packet", e)
+                    }
+                },
+                onDiagnosticsUpdated = { d ->
+                    _networkDiagnostics.value = d
+                }
+            )
+        }
+
         netSyncJob?.cancel()
         netSyncJob = viewModelScope.launch {
+            var hostSnapCounter = 0
             while (isActive && _currentScreen.value == AppScreen.GAME) {
                 val r = activeRoom.value ?: break
                 val s = currentSimulation ?: break
-                val players = roomPlayers.value
-                s.syncRosterFromRoomPlayers(players, ChefTrail.fromId(currentProfile().equippedTrailId))
-                if (!s.isHostAuthoritative) {
-                    remoteGameState.value?.let { s.applyRemoteGameState(it) }
-                }
 
-                // Publish local chef transform
-                val local = s.getLocalChef()
-                if (local != null) {
-                    repository.updatePlayerState(
-                        roomCode = r.roomCode,
-                        posX = local.x.toDouble(),
-                        posZ = local.z.toDouble(),
-                        facingYaw = local.facingYaw.toDouble(),
-                        holdingItem = local.holdingItem?.encode() ?: "",
-                        dashing = local.dashing,
-                        chopping = local.chopping,
-                        actionSeq = localActionSeq,
-                        actionType = lastActionType,
-                        memberUids = r.memberUids
-                    )
-                }
-
-                // Host publishes authoritative kitchen state
                 if (s.isHostAuthoritative) {
-                    repository.publishGameState(
-                        roomCode = r.roomCode,
-                        matchPhase = if (s.shiftEnded) "results" else "playing",
-                        worldIndex = level.worldIndex,
-                        levelIndex = level.levelIndex,
-                        tick = s.tickCount,
-                        remainingSec = s.remainingSec.toInt().coerceAtLeast(0),
-                        score = s.score,
-                        combo = s.combo,
-                        ordersServed = s.ordersServed,
-                        ordersFailed = s.ordersFailed,
-                        orders = s.exportOrdersPayload(),
-                        stations = s.exportStationsPayload(),
-                        processedSeqs = s.exportProcessedSeqs(),
-                        chefItems = s.exportChefItems(),
-                        memberUids = r.memberUids
-                    )
+                    // Host broadcasts authoritative world snapshots at ~20Hz (every ~50ms)
+                    val snap = s.exportWorldSnapshot(s.tickCount)
+                    realNetworkAdapter.broadcastUnreliableToClients(snap.toJson())
+
+                    hostSnapCounter++
+                    // Heartbeat to Firebase every ~10s to keep room valid & prevent ghost servers
+                    if (hostSnapCounter % 200 == 0) {
+                        repository.sendHeartbeat(r.roomCode)
+                    }
+                    delay(50)
+                } else {
+                    // Client transmits input updates at ~30Hz (every ~33ms)
+                    val local = s.getLocalChef()
+                    if (local != null) {
+                        localActionSeq++
+                        val input = PlayerInputPacket(
+                            userId = currentUserId,
+                            seq = localActionSeq,
+                            joyX = joyX,
+                            joyY = joyY,
+                            chopping = chopHeld,
+                            dashing = local.dashing,
+                            facingYaw = local.facingYaw
+                        )
+                        realNetworkAdapter.sendUnreliableToHost(input.toJson())
+                    }
+                    delay(33)
                 }
-                delay(140)
             }
         }
     }
@@ -1014,7 +1107,11 @@ class KitchenViewModel(
     }
 
     fun onActionDash() {
-        currentSimulation?.triggerLocalDash()
+        val sim = currentSimulation ?: return
+        sim.triggerLocalDash()
+        if (!sim.isHostAuthoritative) {
+            sendRemoteAction("dash")
+        }
     }
 
     fun onActionSwapChef() {
@@ -1022,24 +1119,26 @@ class KitchenViewModel(
     }
 
     private fun sendRemoteAction(actionType: String) {
-        val room = activeRoom.value ?: return
-        val local = currentSimulation?.getLocalChef() ?: return
         localActionSeq++
         lastActionType = actionType
         val seq = localActionSeq
-        viewModelScope.launch {
-            repository.updatePlayerState(
-                roomCode = room.roomCode,
-                posX = local.x.toDouble(),
-                posZ = local.z.toDouble(),
-                facingYaw = local.facingYaw.toDouble(),
-                holdingItem = local.holdingItem?.encode() ?: "",
-                dashing = local.dashing,
-                chopping = local.chopping,
-                actionSeq = seq,
-                actionType = actionType,
-                memberUids = room.memberUids
-            )
+        val act = PlayerActionPacket(
+            userId = currentUserId,
+            seq = seq,
+            actionType = actionType
+        )
+        realNetworkAdapter.sendReliableToHost(act.toJson())
+    }
+
+    fun dismissDirectP2PFailedDialog() {
+        _directP2PFailedMessage.value = null
+    }
+
+    fun retryDirectP2PConnection() {
+        val room = activeRoom.value ?: return
+        _directP2PFailedMessage.value = null
+        if (_currentScreen.value == AppScreen.GAME) {
+            startOnlineKitchenSession(room)
         }
     }
 
@@ -1063,6 +1162,12 @@ class KitchenViewModel(
     private fun stopSimulationAndSync() {
         netSyncJob?.cancel()
         netSyncJob = null
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+        realNetworkAdapter.disconnect()
+        applicationContext?.let { ctx ->
+            KitchenHostService.stop(ctx)
+        }
         currentSimulation = null
         gameplayPaused = false
         joyX = 0f

@@ -24,6 +24,11 @@ import com.example.model.RoomGameState
 import com.example.model.RoomPlayer
 import com.example.model.StationCell
 import com.example.model.StationType
+import com.example.network.ChefSnapshot
+import com.example.network.PlayerActionPacket
+import com.example.network.PlayerInputPacket
+import com.example.network.WorldSnapshotPacket
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -159,6 +164,7 @@ class KitchenSimulation(
     private var tipFlashTimer: Float = 0f
     private val pendingDirtyPlateTimers = mutableListOf<Float>()
     private val processedClientSeqs = mutableMapOf<String, Long>()
+    private val remoteClientInputs = ConcurrentHashMap<String, PlayerInputPacket>()
     private val particlePool = ArrayDeque<Particle3D>(MAX_PARTICLES)
     private val movedConveyorKeys = mutableSetOf<Int>()
     private var chopPulseAccum = 0f
@@ -299,11 +305,13 @@ class KitchenSimulation(
                         trail = localTrail
                     )
                 } else {
-                    prev.x = prev.x + (rp.posX.toFloat() - prev.x) * 0.45f
-                    prev.z = prev.z + (rp.posZ.toFloat() - prev.z) * 0.45f
-                    prev.facingYaw = rp.facingYaw.toFloat()
+                    prev.x = prev.x + (rp.posX.toFloat() - prev.x) * 0.65f
+                    prev.z = prev.z + (rp.posZ.toFloat() - prev.z) * 0.65f
+                    val targetYaw = rp.facingYaw.toFloat()
+                    prev.facingYaw += shortestAngleDiff(prev.facingYaw, targetYaw) * 0.7f
                     prev.dashing = rp.dashing
                     prev.chopping = rp.chopping
+                    prev.holdingItem = HeldItem.decode(rp.holdingItem)
                     prev.copy(
                         skin = ChefSkin.fromId(rp.chefSkinId),
                         outfit = ChefOutfit.fromId(rp.equippedOutfitId)
@@ -321,7 +329,8 @@ class KitchenSimulation(
                         trail = if (rp.userId == localChefId) localTrail else ChefTrail.FLOUR_DUST,
                         colorIndex = rp.colorIndex.toInt().coerceIn(0, 3),
                         x = spawn.first,
-                        z = spawn.second
+                        z = spawn.second,
+                        holdingItem = HeldItem.decode(rp.holdingItem)
                     )
                 )
             }
@@ -421,6 +430,15 @@ class KitchenSimulation(
                     runSousChefAutoAssist(chef, clampedDt)
                 } else if (isSoloMode) {
                     chef.chopping = false
+                } else if (isHostAuthoritative) {
+                    val input = remoteClientInputs[chef.id]
+                    if (input != null && chef.respawnTimer <= 0f && !shiftEnded) {
+                        moveChef(chef, input.joyX, input.joyY, clampedDt)
+                        chef.chopping = input.chopping
+                        if (input.chopping) {
+                            processChopForChef(chef, clampedDt)
+                        }
+                    }
                 }
             }
             if (chef.respawnTimer > 0f) {
@@ -2311,6 +2329,143 @@ class KitchenSimulation(
             chef.holdingItem = HeldItem.decode(encoded)
         }
     }
+
+    fun receiveClientInput(input: PlayerInputPacket) {
+        if (!isHostAuthoritative) return
+        val existing = remoteClientInputs[input.userId]
+        if (existing == null || input.seq >= existing.seq) {
+            remoteClientInputs[input.userId] = input
+        }
+    }
+
+    fun receiveClientAction(action: PlayerActionPacket) {
+        if (!isHostAuthoritative) return
+        val lastSeq = processedClientSeqs[action.userId] ?: 0L
+        if (action.seq > lastSeq) {
+            processedClientSeqs[action.userId] = action.seq
+            val chef = chefs.firstOrNull { it.id == action.userId } ?: return
+            when (action.actionType) {
+                "interact" -> performInteractForChef(chef)
+                "throw" -> performThrowForChef(chef)
+                "dash" -> {
+                    if (chef.dashCooldown <= 0f && chef.respawnTimer <= 0f) {
+                        chef.dashing = true
+                        chef.dashTimer = 0.16f
+                        chef.dashCooldown = 0.65f
+                        sfx.playDash()
+                    }
+                }
+            }
+        }
+    }
+
+    fun exportWorldSnapshot(tick: Long): WorldSnapshotPacket {
+        val chefSnaps = chefs.map { c ->
+            ChefSnapshot(
+                id = c.id,
+                x = c.x,
+                z = c.z,
+                facingYaw = c.facingYaw,
+                dashing = c.dashing,
+                chopping = c.chopping,
+                holdingItem = c.holdingItem?.encode() ?: ""
+            )
+        }
+        return WorldSnapshotPacket(
+            tick = tick,
+            remainingSec = remainingSec,
+            score = score,
+            combo = combo,
+            ordersServed = ordersServed,
+            ordersFailed = ordersFailed,
+            prepTimerPaused = prepTimerPaused,
+            shiftEnded = shiftEnded,
+            chefs = chefSnaps,
+            orders = exportOrdersPayload(),
+            stations = exportStationsPayload(),
+            processedSeqs = exportProcessedSeqs(),
+            timestamp = System.currentTimeMillis()
+        )
+    }
+
+    fun applyWorldSnapshot(snap: WorldSnapshotPacket) {
+        if (isHostAuthoritative) return
+        tickCount = snap.tick
+        remainingSec = snap.remainingSec
+        score = snap.score
+        combo = snap.combo
+        ordersServed = snap.ordersServed
+        ordersFailed = snap.ordersFailed
+        if (ordersServed > 0) prepTimerPaused = false
+        shiftEnded = snap.shiftEnded || remainingSec <= 0f
+
+        // Reapply orders
+        orders.clear()
+        for (map in snap.orders) {
+            val rid = map["recipeId"] as? String ?: continue
+            val recipe = RecipeCatalog.byId(rid) ?: continue
+            val rem = ((map["remainingSec"] as? Number)?.toFloat() ?: recipe.timeLimitSec.toFloat())
+            val max = ((map["maxSec"] as? Number)?.toFloat() ?: recipe.timeLimitSec.toFloat())
+            val id = map["id"] as? String ?: rid
+            orders.add(OrderTicket(id, recipe, rem, max))
+        }
+
+        // Reapply stations & floor items
+        for (cell in activeStations) {
+            cell.item = null
+            cell.chopProgress = 0f
+            cell.cookProgress = 0f
+            cell.burnProgress = 0f
+            cell.onFire = false
+        }
+        floorItems.clear()
+
+        for (map in snap.stations) {
+            val isFloor = map["floor"] as? Boolean ?: false
+            val itemStr = map["item"] as? String ?: ""
+            val decoded = HeldItem.decode(itemStr)
+            if (isFloor && decoded != null) {
+                val fx = ((map["fx"] as? Number)?.toFloat() ?: 0f) / 100f
+                val fz = ((map["fz"] as? Number)?.toFloat() ?: 0f) / 100f
+                floorItems.add(FloorItem(id = nextFloorItemId++, item = decoded, x = fx, z = fz))
+                continue
+            }
+            val sx = (map["x"] as? Number)?.toInt() ?: continue
+            val sz = (map["z"] as? Number)?.toInt() ?: continue
+            val cell = cellAt(sx, sz) ?: continue
+            cell.item = decoded
+            cell.chopProgress = ((map["chop"] as? Number)?.toFloat() ?: 0f) / 100f
+            cell.cookProgress = ((map["cook"] as? Number)?.toFloat() ?: 0f) / 100f
+            cell.burnProgress = ((map["burn"] as? Number)?.toFloat() ?: 0f) / 100f
+            cell.onFire = map["fire"] as? Boolean ?: false
+            cell.cleanPlatesAvailable = (map["clean"] as? Number)?.toInt() ?: 0
+            cell.dirtyPlatesWaiting = (map["dirty"] as? Number)?.toInt() ?: 0
+        }
+
+        // Chefs interpolation & reconciliation
+        val chefMap = chefs.associateBy { it.id }
+        for (cs in snap.chefs) {
+            val chef = chefMap[cs.id] ?: continue
+            if (cs.id == localChefId) {
+                // Client's own chef: reconcile if mispredicted by more than 0.45 tiles
+                val dist = hypot(cs.x - chef.x, cs.z - chef.z)
+                if (dist > 0.45f) {
+                    chef.x += (cs.x - chef.x) * 0.35f
+                    chef.z += (cs.z - chef.z) * 0.35f
+                }
+                chef.holdingItem = HeldItem.decode(cs.holdingItem)
+            } else {
+                // Remote chefs: smooth exponential interpolation towards authoritative snapshot
+                chef.x += (cs.x - chef.x) * 0.65f
+                chef.z += (cs.z - chef.z) * 0.65f
+                chef.facingYaw += shortestAngleDiff(chef.facingYaw, cs.facingYaw) * 0.7f
+                chef.dashing = cs.dashing
+                chef.chopping = cs.chopping
+                chef.holdingItem = HeldItem.decode(cs.holdingItem)
+            }
+        }
+    }
+
 
     private companion object {
         const val CHEF_RADIUS = 0.30f

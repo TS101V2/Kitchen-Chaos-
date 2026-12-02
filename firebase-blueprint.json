@@ -166,6 +166,23 @@
         "latestVersionCode", "latestVersionName", "minSupportedVersionCode", "releaseTag",
         "githubOwner", "githubRepo", "downloadUrl", "releaseNotes", "forceUpdate", "publishedByUid", "updatedAt"
       ]
+    },
+    "RoomSignaling": {
+      "title": "RoomSignaling",
+      "description": "WebRTC P2P direct connection signaling session between room host and joining chef client.",
+      "type": "object",
+      "properties": {
+        "peerId": { "type": "string", "description": "UID of the client peer matching document ID." },
+        "hostId": { "type": "string", "description": "UID of the room host." },
+        "offer": { "type": "string", "description": "Serialized SDP offer from client." },
+        "answer": { "type": "string", "description": "Serialized SDP answer from host." },
+        "hostCandidates": { "type": "array", "description": "List of serialized ICE candidates from host." },
+        "clientCandidates": { "type": "array", "description": "List of serialized ICE candidates from client." },
+        "status": { "type": "string", "enum": ["idle", "offering", "answering", "connected", "failed", "closed"], "description": "Current WebRTC handshake state." },
+        "memberUids": { "type": "array", "description": "Denormalized room member UIDs." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on signaling exchange." }
+      },
+      "required": ["peerId", "hostId", "status", "memberUids", "updatedAt"]
     }
   },
   "firestore": {
@@ -196,6 +213,10 @@
     "/rooms/{roomCode}/gameState/{stateId}": {
       "schema": { "$ref": "#/entities/RoomGameState" },
       "description": "Authoritative kitchen simulation state (document id: current)."
+    },
+    "/rooms/{roomCode}/signaling/{peerId}": {
+      "schema": { "$ref": "#/entities/RoomSignaling" },
+      "description": "WebRTC SDP offer/answer and ICE candidate exchange for P2P player-hosted direct multiplayer."
     },
     "/appConfig/{configId}": {
       "schema": { "$ref": "#/entities/AppReleaseConfig" },
