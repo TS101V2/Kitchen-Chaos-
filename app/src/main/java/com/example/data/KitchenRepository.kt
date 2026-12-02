@@ -399,7 +399,12 @@ class KitchenRepository(
                     .whereEqualTo("status", "waiting")
                     .snapshots()
                     .map { snap ->
+                        val nowMs = System.currentTimeMillis()
                         snap.toObjects(MultiplayerRoom::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                            .filter { room ->
+                                val updatedMs = room.updatedAt?.toDate()?.time
+                                updatedMs == null || (nowMs - updatedMs) <= STALE_ROOM_TIMEOUT_MS
+                            }
                             .sortedByDescending { it.createdAt?.seconds ?: 0L }
                     }
                     .logFirestoreErrors(uid, OperationType.LIST, path)
@@ -600,6 +605,10 @@ class KitchenRepository(
 
             if (room.status == "finished") {
                 return Result.failure(IllegalStateException("This kitchen shift has already ended."))
+            }
+            val updatedMs = room.updatedAt?.toDate()?.time
+            if (updatedMs != null && (System.currentTimeMillis() - updatedMs) > STALE_ROOM_TIMEOUT_MS) {
+                return Result.failure(IllegalStateException("Kitchen room '$code' expired (host timed out)."))
             }
 
             val updatedMembers = if (uid in room.memberUids) {
@@ -1001,6 +1010,7 @@ class KitchenRepository(
                     "peerId" to peerId,
                     "hostId" to hostId,
                     "offer" to offerSdp.take(65000),
+                    "answer" to "",
                     "status" to "offering",
                     "hostCandidates" to emptyList<String>(),
                     "clientCandidates" to emptyList<String>(),
@@ -1124,20 +1134,26 @@ class KitchenRepository(
         }
     }
 
-    suspend fun cleanupSignaling(roomCode: String): Result<Unit> {
+    suspend fun cleanupSignaling(roomCode: String, isHost: Boolean = false): Result<Unit> {
         var path = "rooms/$roomCode/signaling"
         return try {
             val firestore = requireDb()
-            requireUserId()
+            val uid = requireUserId()
             val colRef = firestore.collection("rooms").document(roomCode).collection("signaling")
-            path = colRef.path
-            val docs = colRef.get().await()
-            if (!docs.isEmpty) {
-                val batch = firestore.batch()
-                for (d in docs.documents) {
-                    batch.delete(d.reference)
+            if (isHost) {
+                path = colRef.path
+                val docs = colRef.get().await()
+                if (!docs.isEmpty) {
+                    val batch = firestore.batch()
+                    for (d in docs.documents) {
+                        batch.delete(d.reference)
+                    }
+                    batch.commit().await()
                 }
-                batch.commit().await()
+            } else {
+                val ownRef = colRef.document(uid)
+                path = ownRef.path
+                ownRef.delete().await()
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -1201,5 +1217,9 @@ class KitchenRepository(
     private fun generateRoomCode(): String {
         val chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
         return (1..6).map { chars[Random.nextInt(chars.length)] }.joinToString("")
+    }
+
+    companion object {
+        const val STALE_ROOM_TIMEOUT_MS = 90_000L
     }
 }

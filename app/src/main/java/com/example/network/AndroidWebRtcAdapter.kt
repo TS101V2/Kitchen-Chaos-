@@ -3,7 +3,6 @@ package com.example.network
 import android.content.Context
 import android.util.Log
 import com.example.data.KitchenRepository
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -22,6 +21,7 @@ import org.webrtc.SessionDescription
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class AndroidWebRtcAdapter(
     private val context: Context,
@@ -32,9 +32,10 @@ class AndroidWebRtcAdapter(
     private var factory: PeerConnectionFactory? = null
     private var isHost = false
     private var myUid = ""
+    private var hostUidRef = ""
     private var currentRoomCode = ""
     private var signalingJob: Job? = null
-    private var heartbeatPingJob: Job? = null
+    private var statsAndPingJob: Job? = null
 
     private var onClientConnectedCb: ((String) -> Unit)? = null
     private var onClientDisconnectedCb: ((String) -> Unit)? = null
@@ -46,18 +47,34 @@ class AndroidWebRtcAdapter(
     private val peerConnections = ConcurrentHashMap<String, PeerConnection>()
     private val movementChannels = ConcurrentHashMap<String, DataChannel>()
     private val eventChannels = ConcurrentHashMap<String, DataChannel>()
-    private val seenRemoteCandidates = ConcurrentHashMap<String, MutableSet<String>>()
+    private val voiceChannels = ConcurrentHashMap<String, DataChannel>()
+    private val peerIceStates = ConcurrentHashMap<String, PeerConnection.IceConnectionState>()
+    private val peerGatheringStates = ConcurrentHashMap<String, PeerConnection.IceGatheringState>()
+    private val connectedNotifiedPeers = ConcurrentHashMap<String, Boolean>()
+    private val disconnectGraceJobs = ConcurrentHashMap<String, Job>()
+    private val lastOfferByPeer = ConcurrentHashMap<String, String>()
+    private val remoteCandidateQueue = RemoteIceCandidateQueue<IceCandidate>()
     private val pendingLocalCandidates = ConcurrentHashMap<String, MutableList<String>>()
+    private val peerCandidateSummary = ConcurrentHashMap<String, String>()
 
-    private var hostCandidateType = "Direct STUN"
-    private var isDirectEstablished = false
+    @Volatile private var selectedCandidateType = "None"
+    @Volatile private var localCandidateType = "None"
+    @Volatile private var remoteCandidateType = "None"
+    @Volatile private var isDirectEstablished = false
+    @Volatile private var lastErrorMsg: String? = null
+    @Volatile private var lastIceStateLabel = "Idle"
+    @Volatile private var lastGatheringLabel = "New"
+
     private var pingSeq = 0L
-    private var lastRttMs = 0L
-    private var packetsSentCount = 0L
-    private var packetsRecvCount = 0L
-    private var bytesSentCount = 0L
-    private var bytesRecvCount = 0L
-    private var connectionStartTime = 0L
+    @Volatile private var lastRttMs = 0L
+    private val packetsSentCount = AtomicLong(0L)
+    private val packetsRecvCount = AtomicLong(0L)
+    private val bytesSentCount = AtomicLong(0L)
+    private val bytesRecvCount = AtomicLong(0L)
+    private val rejectedPackets = AtomicLong(0L)
+    @Volatile private var lastPacketSentAt = 0L
+    @Volatile private var lastPacketRecvAt = 0L
+    @Volatile private var connectionStartTime = 0L
     private val closed = AtomicBoolean(false)
 
     init {
@@ -104,18 +121,26 @@ class AndroidWebRtcAdapter(
         onPacketReceived: (senderUid: String, packetJson: String, isReliable: Boolean) -> Unit,
         onDiagnosticsUpdated: (diagnostics: ConnectionDiagnostics) -> Unit
     ) {
+        teardownConnectionsOnly()
         isHost = true
         myUid = hostUid
+        hostUidRef = hostUid
         currentRoomCode = roomCode
         closed.set(false)
         connectionStartTime = System.currentTimeMillis()
+        lastErrorMsg = null
+        selectedCandidateType = "Pending"
+        localCandidateType = "Pending"
+        remoteCandidateType = "Pending"
+        lastIceStateLabel = "Listening"
+        lastGatheringLabel = "New"
 
         onClientConnectedCb = onClientConnected
         onClientDisconnectedCb = onClientDisconnected
         onPacketReceivedCb = onPacketReceived
         onDiagnosticsUpdatedCb = onDiagnosticsUpdated
 
-        emitDiagnostics("Host (P2P Server)", "Listening", isDirect = false)
+        emitDiagnostics()
 
         signalingJob?.cancel()
         signalingJob = scope.launch {
@@ -125,29 +150,38 @@ class AndroidWebRtcAdapter(
                     val peerId = sig.peerId
                     if (peerId.isBlank() || peerId == myUid) continue
 
-                    // New offer from client
+                    // Handle initial offer OR client reconnect offer
                     if (sig.status == "offering" && sig.offer.isNotBlank()) {
                         val existingPc = peerConnections[peerId]
-                        if (existingPc == null) {
-                            handleIncomingClientOffer(roomCode, sig.peerId, sig.offer)
+                        val prevOffer = lastOfferByPeer[peerId]
+                        if (existingPc == null || sig.offer != prevOffer) {
+                            if (existingPc != null) {
+                                Log.d(TAG, "Client $peerId re-offering; replacing stale PeerConnection")
+                                disposePeer(peerId, notifyDisconnected = true)
+                            }
+                            lastOfferByPeer[peerId] = sig.offer
+                            handleIncomingClientOffer(roomCode, peerId, sig.offer)
                         }
                     }
 
-                    // Handle incoming client candidates
-                    val seenSet = seenRemoteCandidates.computeIfAbsent(peerId) { mutableSetOf() }
+                    // Buffer or apply incoming client ICE candidates
                     val pc = peerConnections[peerId]
                     if (pc != null) {
                         for (candStr in sig.clientCandidates) {
-                            if (seenSet.add(candStr)) {
-                                parseAndApplyCandidate(pc, candStr)
-                            }
+                            remoteCandidateQueue.enqueueOrApply(
+                                peerId = peerId,
+                                rawKey = candStr,
+                                hasRemoteDescription = pc.remoteDescription != null,
+                                parse = ::parseCandidate,
+                                apply = { cand -> pc.addIceCandidate(cand) }
+                            )
                         }
                     }
                 }
             }
         }
 
-        startPingLoop()
+        startStatsAndPingLoop()
     }
 
     private fun handleIncomingClientOffer(roomCode: String, clientUid: String, offerSdp: String) {
@@ -160,57 +194,90 @@ class AndroidWebRtcAdapter(
                 queueOrSendCandidate(roomCode, clientUid, serialized, isHostCandidate = true)
             }
 
+            override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) {
+                peerGatheringStates[clientUid] = state
+                lastGatheringLabel = state.name
+                emitDiagnostics()
+            }
+
             override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
                 Log.d(TAG, "Host PC IceState with $clientUid: $state")
+                peerIceStates[clientUid] = state
                 when (state) {
                     PeerConnection.IceConnectionState.CONNECTED,
                     PeerConnection.IceConnectionState.COMPLETED -> {
-                        isDirectEstablished = true
-                        emitDiagnostics("Host (P2P Server)", "Connected", isDirect = true)
+                        disconnectGraceJobs.remove(clientUid)?.cancel()
+                        lastIceStateLabel = "Connected"
+                        lastErrorMsg = null
+                        refreshIsDirectFlag()
+                        evaluatePeerReady(clientUid)
+                        emitDiagnostics()
                     }
                     PeerConnection.IceConnectionState.DISCONNECTED -> {
-                        emitDiagnostics("Host (P2P Server)", "Client Disconnected", isDirect = false)
+                        lastIceStateLabel = "Reconnecting"
+                        emitDiagnostics()
+                        scheduleDisconnectGrace(clientUid) {
+                            Log.w(TAG, "Host grace window elapsed for $clientUid")
+                            disposePeer(clientUid, notifyDisconnected = true)
+                            refreshIsDirectFlag()
+                            emitDiagnostics()
+                        }
                     }
-                    PeerConnection.IceConnectionState.FAILED -> {
-                        emitDiagnostics("Host (P2P Server)", "ICE Failed", isDirect = false, err = "Direct P2P NAT connection failed with $clientUid")
-                        onClientDisconnectedCb?.invoke(clientUid)
+                    PeerConnection.IceConnectionState.FAILED,
+                    PeerConnection.IceConnectionState.CLOSED -> {
+                        disconnectGraceJobs.remove(clientUid)?.cancel()
+                        val err = "Direct P2P connection ${state.name.lowercase()} with $clientUid"
+                        lastErrorMsg = err
+                        lastIceStateLabel = if (state == PeerConnection.IceConnectionState.FAILED) "ICE Failed" else "Closed"
+                        disposePeer(clientUid, notifyDisconnected = true)
+                        refreshIsDirectFlag()
+                        emitDiagnostics()
                     }
-                    else -> Unit
+                    else -> {
+                        lastIceStateLabel = state.name
+                        emitDiagnostics()
+                    }
                 }
             }
 
             override fun onDataChannel(dc: DataChannel) {
-                Log.d(TAG, "Host received DataChannel '${dc.label()}' from $clientUid")
-                val isReliable = dc.label() == "events"
-                if (isReliable) {
-                    eventChannels[clientUid] = dc
-                } else {
-                    movementChannels[clientUid] = dc
+                val label = dc.label()
+                Log.d(TAG, "Host received DataChannel '$label' from $clientUid")
+                val isReliable = label == CHANNEL_EVENTS
+                when (label) {
+                    CHANNEL_EVENTS -> eventChannels[clientUid] = dc
+                    CHANNEL_VOICE -> voiceChannels[clientUid] = dc
+                    else -> movementChannels[clientUid] = dc
                 }
 
                 dc.registerObserver(object : DataChannel.Observer {
                     override fun onBufferedAmountChange(previousAmount: Long) {}
                     override fun onStateChange() {
-                        if (dc.state() == DataChannel.State.OPEN) {
-                            emitDiagnostics("Host (P2P Server)", "Connected", isDirect = true)
-                            onClientConnectedCb?.invoke(clientUid)
+                        val st = dc.state()
+                        if (st == DataChannel.State.OPEN) {
+                            evaluatePeerReady(clientUid)
+                            emitDiagnostics()
+                        } else if (st == DataChannel.State.CLOSED) {
+                            when (label) {
+                                CHANNEL_EVENTS -> eventChannels.remove(clientUid, dc)
+                                CHANNEL_VOICE -> voiceChannels.remove(clientUid, dc)
+                                else -> movementChannels.remove(clientUid, dc)
+                            }
+                            if (movementChannels[clientUid] == null && eventChannels[clientUid] == null) {
+                                disposePeer(clientUid, notifyDisconnected = true)
+                            }
+                            emitDiagnostics()
                         }
                     }
 
                     override fun onMessage(buffer: DataChannel.Buffer) {
-                        val bytes = ByteArray(buffer.data.remaining())
-                        buffer.data.get(bytes)
-                        packetsRecvCount++
-                        bytesRecvCount += bytes.size
-                        val text = String(bytes, Charsets.UTF_8)
-                        handlePacketInternal(clientUid, text, isReliable)
+                        handleRawDataChannelBuffer(clientUid, buffer, isReliable)
                     }
                 })
             }
 
             override fun onSignalingChange(state: PeerConnection.SignalingState) {}
             override fun onIceConnectionReceivingChange(receiving: Boolean) {}
-            override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) {}
             override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>) {}
             override fun onAddStream(stream: org.webrtc.MediaStream) {}
             override fun onRemoveStream(stream: org.webrtc.MediaStream) {}
@@ -223,13 +290,14 @@ class AndroidWebRtcAdapter(
 
         pc.setRemoteDescription(object : SimpleSdpObserver() {
             override fun onSetSuccess() {
+                remoteCandidateQueue.flushPending(clientUid) { cand -> pc.addIceCandidate(cand) }
                 pc.createAnswer(object : SimpleSdpObserver() {
                     override fun onCreateSuccess(desc: SessionDescription) {
                         pc.setLocalDescription(object : SimpleSdpObserver() {
                             override fun onSetSuccess() {
                                 scope.launch {
                                     repository.publishSignalingAnswer(roomCode, clientUid, desc.description)
-                                    flushPendingCandidates(roomCode, clientUid, isHostCandidate = true)
+                                    flushPendingLocalCandidates(roomCode, clientUid, isHostCandidate = true)
                                 }
                             }
                         }, desc)
@@ -248,22 +316,32 @@ class AndroidWebRtcAdapter(
         onPacketReceived: (senderUid: String, packetJson: String, isReliable: Boolean) -> Unit,
         onDiagnosticsUpdated: (diagnostics: ConnectionDiagnostics) -> Unit
     ) {
+        teardownConnectionsOnly()
         isHost = false
         myUid = clientUid
+        hostUidRef = hostUid
         currentRoomCode = roomCode
         closed.set(false)
         connectionStartTime = System.currentTimeMillis()
+        lastErrorMsg = null
+        selectedCandidateType = "Pending"
+        localCandidateType = "Pending"
+        remoteCandidateType = "Pending"
+        lastIceStateLabel = "Connecting"
+        lastGatheringLabel = "New"
 
         onHostConnectedCb = onConnected
         onHostDisconnectedCb = onDisconnected
         onPacketReceivedCb = onPacketReceived
         onDiagnosticsUpdatedCb = onDiagnosticsUpdated
 
-        emitDiagnostics("Client (P2P)", "Connecting", isDirect = false)
+        emitDiagnostics()
 
         val f = factory
         if (f == null) {
-            onDisconnected("WebRTC factory could not be initialized")
+            lastErrorMsg = "WebRTC factory could not be initialized"
+            emitDiagnostics()
+            onDisconnected(lastErrorMsg!!)
             return
         }
 
@@ -274,31 +352,62 @@ class AndroidWebRtcAdapter(
                 queueOrSendCandidate(roomCode, clientUid, serialized, isHostCandidate = false)
             }
 
+            override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) {
+                peerGatheringStates[hostUid] = state
+                lastGatheringLabel = state.name
+                emitDiagnostics()
+            }
+
             override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
                 Log.d(TAG, "Client PC IceState: $state")
+                peerIceStates[hostUid] = state
                 when (state) {
                     PeerConnection.IceConnectionState.CONNECTED,
                     PeerConnection.IceConnectionState.COMPLETED -> {
+                        disconnectGraceJobs.remove(hostUid)?.cancel()
                         isDirectEstablished = true
-                        emitDiagnostics("Client (P2P Connected)", "Connected", isDirect = true)
-                        onHostConnectedCb?.invoke()
+                        lastIceStateLabel = "Connected"
+                        lastErrorMsg = null
+                        evaluatePeerReady(hostUid)
+                        emitDiagnostics()
                     }
                     PeerConnection.IceConnectionState.DISCONNECTED -> {
-                        emitDiagnostics("Client (P2P)", "Disconnected", isDirect = false)
+                        lastIceStateLabel = "Reconnecting"
+                        emitDiagnostics()
+                        scheduleDisconnectGrace(hostUid) {
+                            val err = "Direct P2P connection timed out."
+                            lastErrorMsg = err
+                            isDirectEstablished = false
+                            lastIceStateLabel = "Disconnected"
+                            emitDiagnostics()
+                            onHostDisconnectedCb?.invoke(err)
+                        }
                     }
                     PeerConnection.IceConnectionState.FAILED -> {
+                        disconnectGraceJobs.remove(hostUid)?.cancel()
                         val err = "Direct P2P NAT connection failed. Networks cannot route directly via STUN."
-                        emitDiagnostics("Client (P2P)", "Failed", isDirect = false, err = err)
+                        lastErrorMsg = err
+                        isDirectEstablished = false
+                        lastIceStateLabel = "ICE Failed"
+                        emitDiagnostics()
                         onHostDisconnectedCb?.invoke(err)
                     }
-                    else -> Unit
+                    PeerConnection.IceConnectionState.CLOSED -> {
+                        disconnectGraceJobs.remove(hostUid)?.cancel()
+                        isDirectEstablished = false
+                        lastIceStateLabel = "Closed"
+                        emitDiagnostics()
+                    }
+                    else -> {
+                        lastIceStateLabel = state.name
+                        emitDiagnostics()
+                    }
                 }
             }
 
             override fun onDataChannel(dc: DataChannel) {}
             override fun onSignalingChange(state: PeerConnection.SignalingState) {}
             override fun onIceConnectionReceivingChange(receiving: Boolean) {}
-            override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) {}
             override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>) {}
             override fun onAddStream(stream: org.webrtc.MediaStream) {}
             override fun onRemoveStream(stream: org.webrtc.MediaStream) {}
@@ -308,27 +417,36 @@ class AndroidWebRtcAdapter(
 
         val pc = f.createPeerConnection(rtcConfig, pcObserver)
         if (pc == null) {
-            onDisconnected("Unable to create PeerConnection")
+            val err = "Unable to create PeerConnection"
+            lastErrorMsg = err
+            emitDiagnostics()
+            onDisconnected(err)
             return
         }
         peerConnections[hostUid] = pc
 
-        // 1. Unreliable, unordered channel for rapid movement inputs
-        val unregInit = DataChannel.Init().apply {
+        val unreliableInit = DataChannel.Init().apply {
             ordered = false
             maxRetransmits = 0
         }
-        val movDc = pc.createDataChannel("movement", unregInit)
+        val movDc = pc.createDataChannel(CHANNEL_MOVEMENT, unreliableInit)
         movementChannels[hostUid] = movDc
-        setupDataChannelObserver(movDc, hostUid, isReliable = false)
+        setupClientDataChannelObserver(movDc, hostUid, isReliable = false)
 
-        // 2. Reliable, ordered channel for actions & phase transitions
-        val relInit = DataChannel.Init().apply {
+        val reliableInit = DataChannel.Init().apply {
             ordered = true
         }
-        val evtDc = pc.createDataChannel("events", relInit)
+        val evtDc = pc.createDataChannel(CHANNEL_EVENTS, reliableInit)
         eventChannels[hostUid] = evtDc
-        setupDataChannelObserver(evtDc, hostUid, isReliable = true)
+        setupClientDataChannelObserver(evtDc, hostUid, isReliable = true)
+
+        val voiceInit = DataChannel.Init().apply {
+            ordered = false
+            maxRetransmits = 0
+        }
+        val vocDc = pc.createDataChannel(CHANNEL_VOICE, voiceInit)
+        voiceChannels[hostUid] = vocDc
+        setupClientDataChannelObserver(vocDc, hostUid, isReliable = false)
 
         // Create SDP Offer
         pc.createOffer(object : SimpleSdpObserver() {
@@ -343,7 +461,7 @@ class AndroidWebRtcAdapter(
                                 offerSdp = desc.description,
                                 memberUids = listOf(hostUid, clientUid)
                             )
-                            flushPendingCandidates(roomCode, clientUid, isHostCandidate = false)
+                            flushPendingLocalCandidates(roomCode, clientUid, isHostCandidate = false)
                         }
                     }
                 }, desc)
@@ -356,48 +474,71 @@ class AndroidWebRtcAdapter(
             repository.observeSignalingForPeer(roomCode, clientUid).collect { sig ->
                 if (closed.get() || sig == null) return@collect
 
-                if (sig.answer.isNotBlank() && pc.remoteDescription == null) {
+                if (sig.status == "answering" && sig.answer.isNotBlank() && pc.remoteDescription == null) {
                     pc.setRemoteDescription(object : SimpleSdpObserver() {
                         override fun onSetSuccess() {
                             Log.d(TAG, "Client applied Host Answer successfully")
+                            remoteCandidateQueue.flushPending(hostUid) { cand -> pc.addIceCandidate(cand) }
                         }
                     }, SessionDescription(SessionDescription.Type.ANSWER, sig.answer))
                 }
 
-                val seenSet = seenRemoteCandidates.computeIfAbsent(hostUid) { mutableSetOf() }
                 for (candStr in sig.hostCandidates) {
-                    if (seenSet.add(candStr)) {
-                        parseAndApplyCandidate(pc, candStr)
-                    }
+                    remoteCandidateQueue.enqueueOrApply(
+                        peerId = hostUid,
+                        rawKey = candStr,
+                        hasRemoteDescription = pc.remoteDescription != null,
+                        parse = ::parseCandidate,
+                        apply = { cand -> pc.addIceCandidate(cand) }
+                    )
                 }
             }
         }
 
-        startPingLoop()
+        startStatsAndPingLoop()
     }
 
-    private fun setupDataChannelObserver(dc: DataChannel, peerId: String, isReliable: Boolean) {
+    private fun setupClientDataChannelObserver(dc: DataChannel, hostUid: String, isReliable: Boolean) {
         dc.registerObserver(object : DataChannel.Observer {
             override fun onBufferedAmountChange(previousAmount: Long) {}
 
             override fun onStateChange() {
-                Log.d(TAG, "DataChannel '${dc.label()}' state: ${dc.state()}")
-                if (dc.state() == DataChannel.State.OPEN) {
-                    isDirectEstablished = true
-                    emitDiagnostics(if (isHost) "Host (P2P Server)" else "Client (P2P Connected)", "Connected", isDirect = true)
-                    if (!isHost) onHostConnectedCb?.invoke()
+                val st = dc.state()
+                Log.d(TAG, "Client DataChannel '${dc.label()}' state: $st")
+                if (st == DataChannel.State.OPEN) {
+                    evaluatePeerReady(hostUid)
+                    emitDiagnostics()
+                } else if (st == DataChannel.State.CLOSED) {
+                    if (dc.label() == CHANNEL_EVENTS && isDirectEstablished) {
+                        isDirectEstablished = false
+                        lastErrorMsg = "Reliable DataChannel closed"
+                        emitDiagnostics()
+                        onHostDisconnectedCb?.invoke("Direct P2P DataChannel closed")
+                    } else {
+                        emitDiagnostics()
+                    }
                 }
             }
 
             override fun onMessage(buffer: DataChannel.Buffer) {
-                val bytes = ByteArray(buffer.data.remaining())
-                buffer.data.get(bytes)
-                packetsRecvCount++
-                bytesRecvCount += bytes.size
-                val text = String(bytes, Charsets.UTF_8)
-                handlePacketInternal(peerId, text, isReliable)
+                handleRawDataChannelBuffer(hostUid, buffer, isReliable)
             }
         })
+    }
+
+    private fun handleRawDataChannelBuffer(senderUid: String, buffer: DataChannel.Buffer, isReliable: Boolean) {
+        val remaining = buffer.data.remaining()
+        if (remaining <= 0 || remaining > WebRtcPacket.MAX_PACKET_BYTES) {
+            rejectedPackets.incrementAndGet()
+            return
+        }
+        val bytes = ByteArray(remaining)
+        buffer.data.get(bytes)
+        packetsRecvCount.incrementAndGet()
+        bytesRecvCount.addAndGet(bytes.size.toLong())
+        lastPacketRecvAt = System.currentTimeMillis()
+        val text = String(bytes, Charsets.UTF_8)
+        handlePacketInternal(senderUid, text, isReliable)
     }
 
     private fun handlePacketInternal(senderUid: String, packetJson: String, isReliable: Boolean) {
@@ -405,7 +546,6 @@ class AndroidWebRtcAdapter(
             val json = JSONObject(packetJson)
             val type = json.optString("t")
             if (type == PingPongPacket.TYPE_PING) {
-                // Return pong with host timestamp
                 val ping = PingPongPacket.fromJson(json)
                 if (ping != null && isHost) {
                     val pong = PingPongPacket(isPong = true, seq = ping.seq, clientTimestamp = ping.clientTimestamp)
@@ -416,39 +556,135 @@ class AndroidWebRtcAdapter(
                 val pong = PingPongPacket.fromJson(json)
                 if (pong != null && !isHost) {
                     lastRttMs = (System.currentTimeMillis() - pong.clientTimestamp).coerceAtLeast(1L)
-                    emitDiagnostics("Client (P2P Connected)", "Connected", isDirect = true)
+                    emitDiagnostics()
                 }
                 return
             }
-        } catch (e: Exception) {
-            // Not a ping/pong packet, forward to game
+        } catch (_: Exception) {
+            rejectedPackets.incrementAndGet()
+            return
         }
         onPacketReceivedCb?.invoke(senderUid, packetJson, isReliable)
     }
 
-    private fun startPingLoop() {
-        heartbeatPingJob?.cancel()
-        heartbeatPingJob = scope.launch {
+    private fun evaluatePeerReady(peerId: String) {
+        val movOpen = movementChannels[peerId]?.state() == DataChannel.State.OPEN
+        val evtOpen = eventChannels[peerId]?.state() == DataChannel.State.OPEN
+        val iceState = peerIceStates[peerId]
+        val iceReady = iceState == PeerConnection.IceConnectionState.CONNECTED ||
+            iceState == PeerConnection.IceConnectionState.COMPLETED ||
+            (movOpen && evtOpen)
+
+        if (movOpen && evtOpen && iceReady) {
+            if (connectedNotifiedPeers.putIfAbsent(peerId, true) == null) {
+                refreshIsDirectFlag()
+                if (isHost) {
+                    onClientConnectedCb?.invoke(peerId)
+                } else {
+                    onHostConnectedCb?.invoke()
+                }
+            }
+        }
+    }
+
+    private fun refreshIsDirectFlag() {
+        isDirectEstablished = if (isHost) {
+            connectedNotifiedPeers.isNotEmpty() || peerConnections.values.any {
+                it.iceConnectionState() == PeerConnection.IceConnectionState.CONNECTED ||
+                    it.iceConnectionState() == PeerConnection.IceConnectionState.COMPLETED
+            }
+        } else {
+            val hostPc = peerConnections[hostUidRef]
+            val ice = hostPc?.iceConnectionState()
+            (ice == PeerConnection.IceConnectionState.CONNECTED ||
+                ice == PeerConnection.IceConnectionState.COMPLETED) &&
+                eventChannels[hostUidRef]?.state() == DataChannel.State.OPEN
+        }
+    }
+
+    private fun scheduleDisconnectGrace(peerId: String, onTimeout: () -> Unit) {
+        disconnectGraceJobs[peerId]?.cancel()
+        disconnectGraceJobs[peerId] = scope.launch {
+            delay(5000L)
+            if (closed.get()) return@launch
+            val state = peerConnections[peerId]?.iceConnectionState()
+            if (state != PeerConnection.IceConnectionState.CONNECTED &&
+                state != PeerConnection.IceConnectionState.COMPLETED
+            ) {
+                onTimeout()
+            }
+        }
+    }
+
+    private fun startStatsAndPingLoop() {
+        statsAndPingJob?.cancel()
+        statsAndPingJob = scope.launch {
             while (isActive && !closed.get()) {
-                delay(2500L)
+                delay(2000L)
                 if (!isHost && isDirectEstablished) {
                     pingSeq++
                     val ping = PingPongPacket(isPong = false, seq = pingSeq, clientTimestamp = System.currentTimeMillis())
                     sendReliableToHost(ping.toJson())
                 }
+                pollPeerConnectionStats()
+            }
+        }
+    }
+
+    private fun pollPeerConnectionStats() {
+        for ((peerId, pc) in peerConnections) {
+            try {
+                pc.getStats { report ->
+                    var nominatedPair: org.webrtc.RTCStats? = null
+                    val statsMap = report.statsMap
+                    for ((_, stats) in statsMap) {
+                        if (stats.type == "candidate-pair") {
+                            val state = stats.members["state"] as? String
+                            val nominated = stats.members["nominated"] as? Boolean ?: false
+                            if (state == "succeeded" && (nominated || nominatedPair == null)) {
+                                nominatedPair = stats
+                            }
+                        }
+                    }
+                    val pair = nominatedPair ?: return@getStats
+                    val localId = pair.members["localCandidateId"] as? String
+                    val remoteId = pair.members["remoteCandidateId"] as? String
+                    val localType = (localId?.let { statsMap[it]?.members?.get("candidateType") } as? String) ?: "unknown"
+                    val remoteType = (remoteId?.let { statsMap[it]?.members?.get("candidateType") } as? String) ?: "unknown"
+                    val rttSec = (pair.members["currentRoundTripTime"] as? Number)?.toDouble()
+
+                    localCandidateType = localType
+                    remoteCandidateType = remoteType
+                    val assessment = DirectCandidateEvaluator.evaluate(localType, remoteType)
+                    selectedCandidateType = assessment.label
+                    if (!assessment.isDirect) {
+                        lastErrorMsg = assessment.errorReason
+                    }
+                    if (rttSec != null && rttSec > 0.0) {
+                        lastRttMs = (rttSec * 1000.0).toLong().coerceAtLeast(1L)
+                    }
+                    peerCandidateSummary[peerId] = "${peerId.take(6)}:$localType/$remoteType"
+                    emitDiagnostics()
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "getStats failed for $peerId: ${e.message}")
             }
         }
     }
 
     override fun sendUnreliableToHost(packetJson: String) {
         val hostUid = peerConnections.keys.firstOrNull() ?: return
-        val dc = movementChannels[hostUid]
-        sendDataChannelPacket(dc, packetJson)
+        sendDataChannelPacket(movementChannels[hostUid], packetJson)
     }
 
     override fun sendReliableToHost(packetJson: String) {
         val hostUid = peerConnections.keys.firstOrNull() ?: return
-        val dc = eventChannels[hostUid]
+        sendDataChannelPacket(eventChannels[hostUid], packetJson)
+    }
+
+    override fun sendVoiceToHost(packetJson: String) {
+        val hostUid = peerConnections.keys.firstOrNull() ?: return
+        val dc = voiceChannels[hostUid] ?: movementChannels[hostUid]
         sendDataChannelPacket(dc, packetJson)
     }
 
@@ -464,29 +700,42 @@ class AndroidWebRtcAdapter(
         }
     }
 
+    override fun broadcastVoiceToClients(packetJson: String, excludeUid: String?) {
+        for (peerId in peerConnections.keys) {
+            if (excludeUid != null && peerId == excludeUid) continue
+            val dc = voiceChannels[peerId] ?: movementChannels[peerId]
+            sendDataChannelPacket(dc, packetJson)
+        }
+    }
+
     override fun sendReliableToClient(clientUid: String, packetJson: String) {
-        val dc = eventChannels[clientUid]
-        sendDataChannelPacket(dc, packetJson)
+        sendDataChannelPacket(eventChannels[clientUid], packetJson)
     }
 
     private fun sendDataChannelPacket(dc: DataChannel?, packetJson: String) {
         if (dc == null || dc.state() != DataChannel.State.OPEN) return
         val bytes = packetJson.toByteArray(Charsets.UTF_8)
+        if (bytes.size > WebRtcPacket.MAX_PACKET_BYTES) {
+            rejectedPackets.incrementAndGet()
+            return
+        }
         val buffer = DataChannel.Buffer(ByteBuffer.wrap(bytes), false)
-        dc.send(buffer)
-        packetsSentCount++
-        bytesSentCount += bytes.size
+        if (dc.send(buffer)) {
+            packetsSentCount.incrementAndGet()
+            bytesSentCount.addAndGet(bytes.size.toLong())
+            lastPacketSentAt = System.currentTimeMillis()
+        }
     }
 
     private fun queueOrSendCandidate(roomCode: String, peerId: String, candStr: String, isHostCandidate: Boolean) {
         val list = pendingLocalCandidates.computeIfAbsent(peerId) { mutableListOf() }
         synchronized(list) { list.add(candStr) }
         scope.launch {
-            flushPendingCandidates(roomCode, peerId, isHostCandidate)
+            flushPendingLocalCandidates(roomCode, peerId, isHostCandidate)
         }
     }
 
-    private suspend fun flushPendingCandidates(roomCode: String, peerId: String, isHostCandidate: Boolean) {
+    private suspend fun flushPendingLocalCandidates(roomCode: String, peerId: String, isHostCandidate: Boolean) {
         val list = pendingLocalCandidates[peerId] ?: return
         val toSend: List<String>
         synchronized(list) {
@@ -509,91 +758,133 @@ class AndroidWebRtcAdapter(
         return o.toString()
     }
 
-    private fun parseAndApplyCandidate(pc: PeerConnection, candStr: String) {
-        try {
+    private fun parseCandidate(candStr: String): IceCandidate? {
+        return try {
             val o = JSONObject(candStr)
-            val cand = IceCandidate(
+            IceCandidate(
                 o.optString("sdpMid", ""),
                 o.optInt("sdpMLineIndex", 0),
                 o.optString("sdp", "")
             )
-            pc.addIceCandidate(cand)
         } catch (e: Exception) {
             Log.w(TAG, "Failed to parse ICE candidate", e)
+            null
         }
     }
 
-    private fun emitDiagnostics(mode: String, iceState: String, isDirect: Boolean, err: String? = null) {
-        val count = if (isHost) peerConnections.size else (if (isDirect) 1 else 0)
-        val dur = if (connectionStartTime > 0L) (System.currentTimeMillis() - connectionStartTime) / 1000L else 0L
-        val d = ConnectionDiagnostics(
-            mode = mode,
-            iceState = iceState,
-            isDirectConnected = isDirect,
-            selectedCandidateType = hostCandidateType,
-            rttMs = lastRttMs,
-            connectedClients = count,
-            packetsSent = packetsSentCount,
-            packetsReceived = packetsRecvCount,
-            bytesSent = bytesSentCount,
-            bytesReceived = bytesRecvCount,
-            connectionDurationSec = dur,
-            lastError = err
-        )
-        onDiagnosticsUpdatedCb?.invoke(d)
+    private fun disposePeer(peerId: String, notifyDisconnected: Boolean) {
+        disconnectGraceJobs.remove(peerId)?.cancel()
+        val wasConnected = connectedNotifiedPeers.remove(peerId) == true
+        movementChannels.remove(peerId)?.let { dc ->
+            runCatching { dc.close(); dc.dispose() }
+        }
+        eventChannels.remove(peerId)?.let { dc ->
+            runCatching { dc.close(); dc.dispose() }
+        }
+        voiceChannels.remove(peerId)?.let { dc ->
+            runCatching { dc.close(); dc.dispose() }
+        }
+        peerConnections.remove(peerId)?.let { pc ->
+            runCatching { pc.close(); pc.dispose() }
+        }
+        peerIceStates.remove(peerId)
+        peerGatheringStates.remove(peerId)
+        remoteCandidateQueue.clearPeer(peerId)
+        pendingLocalCandidates.remove(peerId)
+        peerCandidateSummary.remove(peerId)
+
+        if (notifyDisconnected && wasConnected && isHost) {
+            onClientDisconnectedCb?.invoke(peerId)
+        }
+    }
+
+    private fun buildChannelStatesLabel(): String {
+        val targetPeer = if (isHost) peerConnections.keys.firstOrNull() else hostUidRef
+        if (targetPeer.isNullOrBlank()) return "mov:IDLE evt:IDLE voc:IDLE"
+        val mov = movementChannels[targetPeer]?.state()?.name ?: "NONE"
+        val evt = eventChannels[targetPeer]?.state()?.name ?: "NONE"
+        val voc = voiceChannels[targetPeer]?.state()?.name ?: "NONE"
+        return "mov:$mov evt:$evt voc:$voc"
+    }
+
+    private fun emitDiagnostics() {
+        onDiagnosticsUpdatedCb?.invoke(getDiagnostics())
     }
 
     override fun getDiagnostics(): ConnectionDiagnostics {
-        val count = if (isHost) peerConnections.size else (if (isDirectEstablished) 1 else 0)
+        val count = if (isHost) {
+            connectedNotifiedPeers.size.coerceAtLeast(
+                peerConnections.values.count {
+                    it.iceConnectionState() == PeerConnection.IceConnectionState.CONNECTED ||
+                        it.iceConnectionState() == PeerConnection.IceConnectionState.COMPLETED
+                }
+            )
+        } else {
+            if (isDirectEstablished) 1 else 0
+        }
         val dur = if (connectionStartTime > 0L) (System.currentTimeMillis() - connectionStartTime) / 1000L else 0L
         return ConnectionDiagnostics(
-            mode = if (isHost) "Host (P2P Server)" else "Client (P2P Connected)",
-            iceState = if (isDirectEstablished) "Connected" else "Idle",
+            mode = if (closed.get()) "Offline" else if (isHost) "Host (P2P Server)" else "Client (P2P Connected)",
+            role = if (closed.get()) "Offline" else if (isHost) "Host" else "Guest",
+            roomCode = currentRoomCode,
+            localUid = myUid,
+            iceState = lastIceStateLabel,
+            iceGatheringState = lastGatheringLabel,
             isDirectConnected = isDirectEstablished,
-            selectedCandidateType = hostCandidateType,
+            selectedCandidateType = selectedCandidateType,
+            localCandidateType = localCandidateType,
+            remoteCandidateType = remoteCandidateType,
+            dataChannelStates = buildChannelStatesLabel(),
             rttMs = lastRttMs,
             connectedClients = count,
-            packetsSent = packetsSentCount,
-            packetsReceived = packetsRecvCount,
-            bytesSent = bytesSentCount,
-            bytesReceived = bytesRecvCount,
+            packetsSent = packetsSentCount.get(),
+            packetsReceived = packetsRecvCount.get(),
+            bytesSent = bytesSentCount.get(),
+            bytesReceived = bytesRecvCount.get(),
+            lastPacketSentAtMs = lastPacketSentAt,
+            lastPacketRecvAtMs = lastPacketRecvAt,
+            rejectedPacketsCount = rejectedPackets.get(),
+            hostPeerSummary = peerCandidateSummary.values.joinToString(" | "),
             connectionDurationSec = dur,
-            lastError = null
+            lastError = lastErrorMsg
         )
+    }
+
+    private fun teardownConnectionsOnly() {
+        signalingJob?.cancel()
+        signalingJob = null
+        statsAndPingJob?.cancel()
+        statsAndPingJob = null
+
+        val peerIds = peerConnections.keys.toList()
+        for (pid in peerIds) {
+            disposePeer(pid, notifyDisconnected = false)
+        }
+        lastOfferByPeer.clear()
+        connectedNotifiedPeers.clear()
+        isDirectEstablished = false
     }
 
     override fun disconnect() {
         closed.set(true)
-        signalingJob?.cancel()
-        signalingJob = null
-        heartbeatPingJob?.cancel()
-        heartbeatPingJob = null
+        teardownConnectionsOnly()
+        lastIceStateLabel = "Closed"
 
-        for ((_, dc) in movementChannels) {
-            try { dc.close() } catch (e: Exception) {}
-        }
-        movementChannels.clear()
+        val code = currentRoomCode
+        val uid = myUid
+        val wasHost = isHost
+        currentRoomCode = ""
 
-        for ((_, dc) in eventChannels) {
-            try { dc.close() } catch (e: Exception) {}
-        }
-        eventChannels.clear()
-
-        for ((_, pc) in peerConnections) {
-            try { pc.close() } catch (e: Exception) {}
-        }
-        peerConnections.clear()
-        seenRemoteCandidates.clear()
-        pendingLocalCandidates.clear()
-        isDirectEstablished = false
-
-        if (currentRoomCode.isNotBlank()) {
-            val code = currentRoomCode
+        if (code.isNotBlank()) {
             scope.launch {
-                repository.cleanupSignaling(code)
+                if (wasHost) {
+                    repository.cleanupSignaling(code)
+                } else if (uid.isNotBlank()) {
+                    repository.updateSignalingStatus(code, uid, "closed")
+                }
             }
         }
-        emitDiagnostics("Offline", "Closed", isDirect = false)
+        emitDiagnostics()
     }
 
     private open class SimpleSdpObserver : SdpObserver {
@@ -605,5 +896,8 @@ class AndroidWebRtcAdapter(
 
     private companion object {
         const val TAG = "WebRtcAdapter"
+        const val CHANNEL_MOVEMENT = "movement"
+        const val CHANNEL_EVENTS = "events"
+        const val CHANNEL_VOICE = "voice"
     }
 }

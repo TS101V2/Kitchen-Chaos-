@@ -27,11 +27,9 @@ import com.example.model.GameHudState
 import com.example.model.LevelConfig
 import com.example.model.LevelProgress
 import com.example.model.MultiplayerRoom
-import com.example.model.RoomGameState
 import com.example.model.RoomPlayer
 import com.example.model.ShiftRewardSummary
 import com.example.model.UserProfile
-import com.example.model.VoicePacket
 import com.example.network.AndroidWebRtcAdapter
 import com.example.network.ConnectionDiagnostics
 import com.example.network.KitchenHostService
@@ -39,6 +37,9 @@ import com.example.network.KitchenNetworkAdapter
 import com.example.network.LoopbackTestNetworkAdapter
 import com.example.network.PlayerActionPacket
 import com.example.network.PlayerInputPacket
+import com.example.network.ReliableGameEventPacket
+import com.example.network.VoiceFramePacket
+import com.example.network.WebRtcPacket
 import com.example.network.WorldSnapshotPacket
 import org.json.JSONObject
 import kotlinx.coroutines.CancellationException
@@ -50,6 +51,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -98,8 +100,7 @@ class KitchenViewModel(
         ?: (applicationContext?.let { AndroidWebRtcAdapter(it, repository, viewModelScope) }
             ?: LoopbackTestNetworkAdapter(currentUserId))
 
-    private val _networkDiagnostics = MutableStateFlow(ConnectionDiagnostics())
-    val networkDiagnostics = _networkDiagnostics.asStateFlow()
+    private val _rawNetworkDiagnostics = MutableStateFlow(ConnectionDiagnostics())
 
     private val _directP2PFailedMessage = MutableStateFlow<String?>(null)
     val directP2PFailedMessage = _directP2PFailedMessage.asStateFlow()
@@ -177,14 +178,32 @@ class KitchenViewModel(
     @Volatile var gameplayPaused: Boolean = false
 
     private val seenGuideLevels = mutableSetOf<String>()
+    private var localInputSeq = 0L
     private var localActionSeq = 0L
-    private var lastActionType = ""
     private var lastSyncedMemberUids: List<String> = emptyList()
     private var netSyncJob: Job? = null
     private var heartbeatJob: Job? = null
+    private var p2pSessionRoomCode: String? = null
+    private var p2pSessionHostId: String? = null
+    private var observedActiveRoomCode: String? = null
     private var resultSavedForMatch = false
 
+    val networkDiagnostics: StateFlow<ConnectionDiagnostics> = combine(
+        _rawNetworkDiagnostics,
+        voiceChat.voiceDiagnostics,
+        _activeRoomCode
+    ) { diag, voiceSummary, code ->
+        val snapTick = currentSimulation?.lastAppliedSnapshotTick ?: 0L
+        diag.copy(
+            roomCode = diag.roomCode.ifBlank { code ?: "" },
+            localUid = diag.localUid.ifBlank { currentUserId },
+            voiceState = voiceSummary,
+            lastSnapshotTick = maxOf(diag.lastSnapshotTick, snapTick)
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), ConnectionDiagnostics())
+
     init {
+        applicationContext?.let { voiceChat.bindContext(it) }
         applySettingsToEngines(_settingsState.value)
         bgm.setTrack(BgmTrack.MENU)
         viewModelScope.launch {
@@ -198,6 +217,7 @@ class KitchenViewModel(
                 heartbeatJob = null
                 if (code != null) {
                     heartbeatJob = viewModelScope.launch {
+                        repository.sendHeartbeat(code)
                         while (isActive) {
                             delay(12000L)
                             repository.sendHeartbeat(code).onFailure { err ->
@@ -293,31 +313,21 @@ class KitchenViewModel(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
 
-    val voicePackets: StateFlow<List<VoicePacket>> = _activeRoomCode
-        .flatMapLatest { code ->
-            if (code == null) flowOf(emptyList())
-            else repository.observeVoicePackets(code, currentUserId).catch { e ->
-                if (e is CancellationException && e.cause == null) throw e
-                emit(emptyList())
-            }
-        }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
-
-    val remoteGameState: StateFlow<RoomGameState?> = _activeRoomCode
-        .flatMapLatest { code ->
-            if (code == null) flowOf(null)
-            else repository.observeRoomGameState(code).catch { e ->
-                if (e is CancellationException && e.cause == null) throw e
-                emit(null)
-            }
-        }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), null)
-
     init {
-        // React to room membership & status transitions automatically
+        // React to room membership, P2P session lifetime, and status transitions automatically
         viewModelScope.launch {
             activeRoom.collect { room ->
-                if (room == null) return@collect
+                val expectedCode = _activeRoomCode.value
+                if (room == null) {
+                    if (expectedCode != null && observedActiveRoomCode == expectedCode) {
+                        leaveRoomLocalCleanup()
+                        _statusMessage.value = "Kitchen room was closed or no longer exists."
+                    }
+                    return@collect
+                }
+                observedActiveRoomCode = room.roomCode
+                ensureRoomP2pConnected(room, forceRestart = false)
+
                 if (room.memberUids != lastSyncedMemberUids && currentUserId in room.memberUids) {
                     lastSyncedMemberUids = room.memberUids
                     repository.syncPlayerMembership(room.roomCode, room.memberUids)
@@ -344,10 +354,19 @@ class KitchenViewModel(
             }
         }
 
-        // Handle incoming voice chat audio packets
+        // Synchronize live cosmetics & host notification counts from room roster metadata
         viewModelScope.launch {
-            voicePackets.collect { packets ->
-                voiceChat.handleIncomingVoicePackets(currentUserId, packets)
+            roomPlayers.collect { players ->
+                val sim = currentSimulation
+                if (sim != null && !sim.isSoloMode && players.isNotEmpty()) {
+                    sim.enqueueRosterSync(players, ChefTrail.fromId(currentProfile().equippedTrailId))
+                }
+                val r = activeRoom.value
+                if (r != null && r.hostId == currentUserId && p2pSessionRoomCode == r.roomCode) {
+                    applicationContext?.let { ctx ->
+                        KitchenHostService.start(ctx, r.roomCode, players.size.coerceAtLeast(1))
+                    }
+                }
             }
         }
     }
@@ -754,6 +773,13 @@ class KitchenViewModel(
     fun hostStartMatch() {
         val room = activeRoom.value ?: return
         if (room.hostId != currentUserId) return
+        localActionSeq++
+        realNetworkAdapter.broadcastReliableToClients(
+            ReliableGameEventPacket(
+                eventSeq = localActionSeq,
+                kind = ReliableGameEventPacket.KIND_MATCH_START
+            ).toJson()
+        )
         viewModelScope.launch {
             repository.updateLobbyConfig(
                 roomCode = room.roomCode,
@@ -769,24 +795,14 @@ class KitchenViewModel(
         val room = activeRoom.value ?: return
         if (room.hostId != currentUserId) return
         stopSimulationAndSync()
+        localActionSeq++
+        realNetworkAdapter.broadcastReliableToClients(
+            ReliableGameEventPacket(
+                eventSeq = localActionSeq,
+                kind = ReliableGameEventPacket.KIND_RETURN_LOBBY
+            ).toJson()
+        )
         viewModelScope.launch {
-            repository.publishGameState(
-                roomCode = room.roomCode,
-                matchPhase = "lobby",
-                worldIndex = room.worldIndex.toInt(),
-                levelIndex = room.levelIndex.toInt(),
-                tick = 0L,
-                remainingSec = 180,
-                score = 0,
-                combo = 0,
-                ordersServed = 0,
-                ordersFailed = 0,
-                orders = emptyList(),
-                stations = emptyList(),
-                processedSeqs = emptyMap(),
-                chefItems = emptyMap(),
-                memberUids = room.memberUids
-            )
             repository.updateLobbyConfig(
                 roomCode = room.roomCode,
                 worldIndex = room.worldIndex.toInt(),
@@ -816,30 +832,33 @@ class KitchenViewModel(
     fun toggleMicVoiceChat() {
         val room = activeRoom.value ?: return
         val prof = currentProfile()
+        val isHost = room.hostId == currentUserId
+        ensureRoomP2pConnected(room, forceRestart = false)
         if (voiceChat.micEnabled.value) {
-            voiceChat.stopCapture { seq ->
-                repository.publishVoicePacket(
-                    roomCode = room.roomCode,
-                    displayName = prof.displayName,
-                    speaking = false,
-                    audioLevel = 0.0,
-                    seq = seq,
-                    audioData = "",
-                    memberUids = activeRoom.value?.memberUids ?: room.memberUids
-                )
+            voiceChat.stopCapture(currentUserId, prof.displayName) { silentFrame ->
+                transmitVoiceFrame(isHost = isHost, json = silentFrame.toJson())
             }
         } else {
-            voiceChat.startCapture { speaking, level, seq, b64 ->
-                val members = activeRoom.value?.memberUids ?: room.memberUids
-                repository.publishVoicePacket(
-                    roomCode = room.roomCode,
-                    displayName = prof.displayName,
-                    speaking = speaking,
-                    audioLevel = level,
-                    seq = seq,
-                    audioData = b64,
-                    memberUids = members
-                )
+            voiceChat.startCapture(currentUserId, prof.displayName) { frame ->
+                transmitVoiceFrame(isHost = isHost, json = frame.toJson())
+            }
+        }
+    }
+
+    private fun transmitVoiceFrame(isHost: Boolean, json: String) {
+        if (isHost) {
+            realNetworkAdapter.broadcastVoiceToClients(json, excludeUid = null)
+        } else {
+            realNetworkAdapter.sendVoiceToHost(json)
+        }
+    }
+
+    fun onAppPaused() {
+        if (voiceChat.micEnabled.value) {
+            val prof = currentProfile()
+            val isHost = activeRoom.value?.hostId == currentUserId
+            voiceChat.stopCapture(currentUserId, prof.displayName) { silentFrame ->
+                transmitVoiceFrame(isHost = isHost, json = silentFrame.toJson())
             }
         }
     }
@@ -851,32 +870,164 @@ class KitchenViewModel(
     fun leaveCurrentRoom() {
         val room = activeRoom.value
         stopSimulationAndSync()
-        voiceChat.stopCapture()
+        stopRoomP2pAndService()
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+        voiceChat.resetRoomVoiceState()
         _activeRoomCode.value = null
+        observedActiveRoomCode = null
         lastSyncedMemberUids = emptyList()
         _currentScreen.value = AppScreen.MULTIPLAYER_HUB
         bgm.setTrack(BgmTrack.LOBBY)
         if (room != null) {
+            val wasHost = room.hostId == currentUserId
             viewModelScope.launch {
                 repository.leaveOrCloseRoom(room)
-                repository.cleanupSignaling(room.roomCode)
+                repository.cleanupSignaling(room.roomCode, isHost = wasHost)
             }
         }
     }
 
     private fun leaveRoomLocalCleanup() {
         stopSimulationAndSync()
-        voiceChat.stopCapture()
+        stopRoomP2pAndService()
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+        voiceChat.resetRoomVoiceState()
         _activeRoomCode.value = null
+        observedActiveRoomCode = null
         lastSyncedMemberUids = emptyList()
         _currentScreen.value = AppScreen.MULTIPLAYER_HUB
         bgm.setTrack(BgmTrack.LOBBY)
+    }
+
+    private fun ensureRoomP2pConnected(room: MultiplayerRoom, forceRestart: Boolean) {
+        if (!forceRestart && p2pSessionRoomCode == room.roomCode && p2pSessionHostId == room.hostId) {
+            return
+        }
+        p2pSessionRoomCode = room.roomCode
+        p2pSessionHostId = room.hostId
+        val isHost = room.hostId == currentUserId
+
+        if (isHost) {
+            applicationContext?.let { ctx ->
+                KitchenHostService.start(ctx, room.roomCode, roomPlayers.value.size.coerceAtLeast(1))
+            }
+            realNetworkAdapter.startHost(
+                roomCode = room.roomCode,
+                hostUid = currentUserId,
+                onClientConnected = { clientUid ->
+                    Log.d(TAG, "Direct P2P Client Connected: $clientUid")
+                    applicationContext?.let { ctx ->
+                        KitchenHostService.start(ctx, room.roomCode, roomPlayers.value.size.coerceAtLeast(1))
+                    }
+                    // Immediately push current world snapshot if a match is active
+                    currentSimulation?.takeIf { !it.isSoloMode && it.isHostAuthoritative }?.let { sim ->
+                        realNetworkAdapter.broadcastUnreliableToClients(sim.exportWorldSnapshot(sim.tickCount).toJson())
+                    }
+                },
+                onClientDisconnected = { clientUid ->
+                    Log.d(TAG, "Direct P2P Client Disconnected: $clientUid")
+                    currentSimulation?.enqueuePeerDisconnected(clientUid)
+                },
+                onPacketReceived = { senderUid, packetJson, isReliable ->
+                    routeIncomingPacket(isHost = true, senderUid = senderUid, packetJson = packetJson, isReliable = isReliable)
+                },
+                onDiagnosticsUpdated = { d ->
+                    _rawNetworkDiagnostics.value = d
+                }
+            )
+        } else {
+            realNetworkAdapter.connectClient(
+                roomCode = room.roomCode,
+                clientUid = currentUserId,
+                hostUid = room.hostId,
+                onConnected = {
+                    Log.d(TAG, "Direct P2P Connected to Host: ${room.hostId}")
+                    _directP2PFailedMessage.value = null
+                },
+                onDisconnected = { reason ->
+                    Log.w(TAG, "Direct P2P Disconnected from Host: $reason")
+                    _directP2PFailedMessage.value = reason
+                },
+                onPacketReceived = { senderUid, packetJson, isReliable ->
+                    routeIncomingPacket(isHost = false, senderUid = senderUid, packetJson = packetJson, isReliable = isReliable)
+                },
+                onDiagnosticsUpdated = { d ->
+                    _rawNetworkDiagnostics.value = d
+                }
+            )
+        }
+    }
+
+    private fun routeIncomingPacket(
+        isHost: Boolean,
+        senderUid: String,
+        packetJson: String,
+        isReliable: Boolean
+    ) {
+        if (packetJson.length > WebRtcPacket.MAX_PACKET_BYTES) return
+        try {
+            val json = JSONObject(packetJson)
+            val sim = currentSimulation
+            when (json.optString("t")) {
+                VoiceFramePacket.TYPE -> {
+                    val frame = VoiceFramePacket.fromJson(json) ?: return
+                    if (isHost && frame.userId != senderUid) return
+                    voiceChat.handleIncomingP2pVoiceFrame(currentUserId, frame)
+                    if (isHost) {
+                        realNetworkAdapter.broadcastVoiceToClients(packetJson, excludeUid = senderUid)
+                    }
+                }
+                PlayerInputPacket.TYPE -> {
+                    if (!isHost) return
+                    val input = PlayerInputPacket.fromJson(json) ?: return
+                    sim?.takeIf { it.isHostAuthoritative && !it.isSoloMode }?.enqueueClientInput(senderUid, input)
+                }
+                PlayerActionPacket.TYPE -> {
+                    if (!isHost) return
+                    val action = PlayerActionPacket.fromJson(json) ?: return
+                    sim?.takeIf { it.isHostAuthoritative && !it.isSoloMode }?.enqueueClientAction(senderUid, action)
+                }
+                WorldSnapshotPacket.TYPE -> {
+                    if (isHost) return
+                    val snap = WorldSnapshotPacket.fromJson(json) ?: return
+                    sim?.takeIf { !it.isHostAuthoritative && !it.isSoloMode }?.enqueueWorldSnapshot(snap)
+                }
+                ReliableGameEventPacket.TYPE -> {
+                    if (isHost) return
+                    val evt = ReliableGameEventPacket.fromJson(json) ?: return
+                    when (evt.kind) {
+                        ReliableGameEventPacket.KIND_MATCH_START -> {
+                            val room = activeRoom.value
+                            if (room != null && _currentScreen.value == AppScreen.LOBBY) {
+                                viewModelScope.launch { startOnlineKitchenSession(room) }
+                            }
+                        }
+                        ReliableGameEventPacket.KIND_RETURN_LOBBY -> {
+                            if (_currentScreen.value == AppScreen.GAME && currentSimulation?.isSoloMode == false) {
+                                viewModelScope.launch {
+                                    stopSimulationAndSync()
+                                    bgm.setTrack(BgmTrack.LOBBY)
+                                    _currentScreen.value = AppScreen.LOBBY
+                                }
+                            }
+                        }
+                    }
+                    sim?.takeIf { !it.isHostAuthoritative && !it.isSoloMode }?.enqueueReliableGameEvent(evt)
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Error routing P2P packet (reliable=$isReliable)", e)
+        }
     }
 
     private fun startOnlineKitchenSession(room: MultiplayerRoom) {
         resultSavedForMatch = false
         gameplayPaused = false
         _lastShiftReward.value = null
+        localInputSeq = 0L
+        localActionSeq = 0L
         val level = com.example.model.LevelCatalog.get(room.worldIndex.toInt(), room.levelIndex.toInt())
         val isHost = room.hostId == currentUserId
         val localTrail = ChefTrail.fromId(currentProfile().equippedTrailId)
@@ -888,6 +1039,7 @@ class KitchenViewModel(
             sfx = sfx
         ).apply {
             cameraShakeEnabled = _settingsState.value.cameraShakeEnabled
+            autoAssistEnabled = _settingsState.value.sousChefAutoAssist
             particleQuality = _resolvedRenderProfile.value.particleQuality
         }
         sim.syncRosterFromRoomPlayers(roomPlayers.value, localTrail)
@@ -900,151 +1052,43 @@ class KitchenViewModel(
             isHurryUp = false
         )
 
-        // Initialize WebRTC Direct P2P Networking
-        if (isHost) {
-            applicationContext?.let { ctx ->
-                KitchenHostService.start(ctx, room.roomCode, roomPlayers.value.size)
-            }
-            realNetworkAdapter.startHost(
-                roomCode = room.roomCode,
-                hostUid = currentUserId,
-                onClientConnected = { clientUid ->
-                    Log.d(TAG, "Direct P2P Client Connected: $clientUid")
-                    applicationContext?.let { ctx ->
-                        KitchenHostService.start(ctx, room.roomCode, roomPlayers.value.size)
-                    }
-                },
-                onClientDisconnected = { clientUid ->
-                    Log.d(TAG, "Direct P2P Client Disconnected: $clientUid")
-                },
-                onPacketReceived = { senderUid, packetJson, isReliable ->
-                    try {
-                        val json = JSONObject(packetJson)
-                        when (json.optString("t")) {
-                            PlayerInputPacket.TYPE -> {
-                                val input = PlayerInputPacket.fromJson(json)
-                                if (input != null) sim.receiveClientInput(input)
-                            }
-                            PlayerActionPacket.TYPE -> {
-                                val action = PlayerActionPacket.fromJson(json)
-                                if (action != null) sim.receiveClientAction(action)
-                            }
-                        }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Error handling client packet", e)
-                    }
-                },
-                onDiagnosticsUpdated = { d ->
-                    _networkDiagnostics.value = d
-                }
-            )
-        } else {
-            realNetworkAdapter.connectClient(
-                roomCode = room.roomCode,
-                clientUid = currentUserId,
-                hostUid = room.hostId,
-                onConnected = {
-                    Log.d(TAG, "Direct P2P Connected to Host: ${room.hostId}")
-                },
-                onDisconnected = { reason ->
-                    Log.w(TAG, "Direct P2P Disconnected from Host: $reason")
-                    _directP2PFailedMessage.value = reason
-                },
-                onPacketReceived = { senderUid, packetJson, isReliable ->
-                    try {
-                        val json = JSONObject(packetJson)
-                        if (json.optString("t") == WorldSnapshotPacket.TYPE) {
-                            val snap = WorldSnapshotPacket.fromJson(json)
-                            if (snap != null) sim.applyWorldSnapshot(snap)
-                        }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Error handling host snapshot packet", e)
-                    }
-                },
-                onDiagnosticsUpdated = { d ->
-                    _networkDiagnostics.value = d
-                }
-            )
-        }
-
-        if (!isHost) {
-            viewModelScope.launch {
-                remoteGameState.collect { state ->
-                    if (state != null && currentSimulation?.isHostAuthoritative == false) {
-                        currentSimulation?.applyRemoteGameState(state)
-                    }
-                }
-            }
-        }
+        // Ensure direct WebRTC P2P is connected (reuses warm Lobby peer connections when already live)
+        ensureRoomP2pConnected(room, forceRestart = false)
 
         netSyncJob?.cancel()
         netSyncJob = viewModelScope.launch {
-            var hostSnapCounter = 0
             while (isActive && _currentScreen.value == AppScreen.GAME) {
-                val r = activeRoom.value ?: break
                 val s = currentSimulation ?: break
-
                 if (s.isHostAuthoritative) {
-                    // Host broadcasts authoritative world snapshots at ~20Hz (every ~50ms)
-                    val snap = s.exportWorldSnapshot(s.tickCount)
-                    realNetworkAdapter.broadcastUnreliableToClients(snap.toJson())
-
-                    hostSnapCounter++
-                    // Publish authoritative game state to Firestore every ~500ms as reliable sync fallback
-                    if (hostSnapCounter % 10 == 0) {
-                        repository.publishGameState(
-                            roomCode = r.roomCode,
-                            matchPhase = if (s.shiftEnded) "results" else "playing",
-                            worldIndex = r.worldIndex.toInt(),
-                            levelIndex = r.levelIndex.toInt(),
-                            tick = s.tickCount,
-                            remainingSec = s.remainingSec.toInt(),
-                            score = s.score,
-                            combo = s.combo,
-                            ordersServed = s.ordersServed,
-                            ordersFailed = s.ordersFailed,
-                            orders = s.exportOrdersPayload(),
-                            stations = s.exportStationsPayload(),
-                            processedSeqs = s.exportProcessedSeqs(),
-                            chefItems = s.exportChefItems(),
-                            memberUids = r.memberUids
-                        )
+                    s.pollLatestHostSnapshot()?.let { snap ->
+                        realNetworkAdapter.broadcastUnreliableToClients(snap.toJson())
                     }
-
-                    // Heartbeat to Firebase every ~10s to keep room valid & prevent ghost servers
-                    if (hostSnapCounter % 200 == 0) {
-                        repository.sendHeartbeat(r.roomCode)
+                    val events = s.drainOutgoingEvents()
+                    for (evt in events) {
+                        realNetworkAdapter.broadcastReliableToClients(evt.toJson())
                     }
-                    delay(50)
+                    delay(25)
                 } else {
-                    // Client transmits input updates at ~30Hz (every ~33ms) and updates player state in Firestore
-                    val local = s.getLocalChef()
-                    if (local != null) {
-                        localActionSeq++
-                        val input = PlayerInputPacket(
-                            userId = currentUserId,
-                            seq = localActionSeq,
-                            joyX = joyX,
-                            joyY = joyY,
-                            chopping = chopHeld,
-                            dashing = local.dashing,
-                            facingYaw = local.facingYaw
-                        )
-                        realNetworkAdapter.sendUnreliableToHost(input.toJson())
-
-                        repository.updatePlayerState(
-                            roomCode = r.roomCode,
-                            posX = local.x.toDouble(),
-                            posZ = local.z.toDouble(),
-                            facingYaw = local.facingYaw.toDouble(),
-                            holdingItem = local.holdingItem?.encode() ?: "",
-                            dashing = local.dashing,
-                            chopping = local.chopping,
-                            actionSeq = localActionSeq,
-                            actionType = lastActionType,
-                            memberUids = r.memberUids
-                        )
-                        lastActionType = ""
+                    val queuedInput = s.consumeLatestOutboundInput()
+                    if (queuedInput != null) {
+                        localInputSeq = maxOf(localInputSeq + 1L, queuedInput.seq)
+                        realNetworkAdapter.sendUnreliableToHost(queuedInput.toJson())
+                    } else {
+                        val local = s.getLocalChef()
+                        if (local != null) {
+                            localInputSeq++
+                            val fallbackInput = PlayerInputPacket(
+                                userId = currentUserId,
+                                seq = localInputSeq,
+                                joyX = joyX,
+                                joyY = joyY,
+                                chopping = chopHeld && !s.shiftEnded,
+                                dashing = local.dashing,
+                                facingYaw = local.facingYaw,
+                                dt = 0.033f
+                            )
+                            realNetworkAdapter.sendUnreliableToHost(fallbackInput.toJson())
+                        }
                     }
                     delay(33)
                 }
@@ -1064,7 +1108,7 @@ class KitchenViewModel(
                 joyX = joyX,
                 joyY = joyY,
                 choppingHeld = chopHeld,
-                remotePlayers = if (sim.isSoloMode) emptyList() else roomPlayers.value
+                remotePlayers = emptyList()
             )
         }
 
@@ -1165,7 +1209,6 @@ class KitchenViewModel(
 
     private fun sendRemoteAction(actionType: String) {
         localActionSeq++
-        lastActionType = actionType
         val seq = localActionSeq
         val act = PlayerActionPacket(
             userId = currentUserId,
@@ -1182,9 +1225,7 @@ class KitchenViewModel(
     fun retryDirectP2PConnection() {
         val room = activeRoom.value ?: return
         _directP2PFailedMessage.value = null
-        if (_currentScreen.value == AppScreen.GAME) {
-            startOnlineKitchenSession(room)
-        }
+        ensureRoomP2pConnected(room, forceRestart = true)
     }
 
     fun exitGameToMenu() {
@@ -1207,12 +1248,6 @@ class KitchenViewModel(
     private fun stopSimulationAndSync() {
         netSyncJob?.cancel()
         netSyncJob = null
-        heartbeatJob?.cancel()
-        heartbeatJob = null
-        realNetworkAdapter.disconnect()
-        applicationContext?.let { ctx ->
-            KitchenHostService.stop(ctx)
-        }
         currentSimulation = null
         gameplayPaused = false
         joyX = 0f
@@ -1220,9 +1255,23 @@ class KitchenViewModel(
         chopHeld = false
     }
 
+    private fun stopRoomP2pAndService() {
+        p2pSessionRoomCode = null
+        p2pSessionHostId = null
+        realNetworkAdapter.disconnect()
+        _rawNetworkDiagnostics.value = ConnectionDiagnostics()
+        _directP2PFailedMessage.value = null
+        applicationContext?.let { ctx ->
+            KitchenHostService.stop(ctx)
+        }
+    }
+
     override fun onCleared() {
         super.onCleared()
         stopSimulationAndSync()
+        stopRoomP2pAndService()
+        heartbeatJob?.cancel()
+        heartbeatJob = null
         bgm.release()
         voiceChat.release()
     }

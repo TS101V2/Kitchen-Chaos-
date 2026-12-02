@@ -802,3 +802,163 @@ fun VirtualJoystick(
         }
     }
 }
+
+@Composable
+fun MultiplayerDiagnosticsDialog(
+    diagnostics: com.example.network.ConnectionDiagnostics,
+    speakers: Map<String, com.example.audio.VoiceSpeakerState>,
+    localMicEnabled: Boolean,
+    onRetryConnection: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val verdictColor = when {
+        diagnostics.isRelayDetected -> com.example.ui.theme.FlameTerracotta
+        diagnostics.isDirectConnected -> com.example.ui.theme.BasilGreen
+        else -> com.example.ui.theme.SaffronGold
+    }
+    val verdictText = when {
+        diagnostics.isRelayDetected -> "TURN Relay Detected (Direct-Only Policy)"
+        diagnostics.isDirectConnected -> "Direct P2P Connected (${diagnostics.rttMs} ms)"
+        else -> "Direct P2P: ${diagnostics.iceState}"
+    }
+    val maskedUid = if (diagnostics.localUid.length > 10) {
+        "${diagnostics.localUid.take(5)}…${diagnostics.localUid.takeLast(4)}"
+    } else diagnostics.localUid.ifBlank { "-" }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xC0140B08))
+            .clickable(enabled = false) {}
+            .safeDrawingPadding()
+            .padding(horizontal = 18.dp, vertical = 12.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        OvercookedPanel(
+            modifier = Modifier
+                .widthIn(max = 540.dp)
+                .fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(16.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Multiplayer & Voice Diagnostics",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = EspressoInk
+                    )
+                    Surface(
+                        color = verdictColor.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.2.dp, verdictColor)
+                    ) {
+                        Text(
+                            text = diagnostics.role.ifBlank { "NONE" },
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = verdictColor,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+
+                Surface(
+                    color = WarmCreamBg,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, CocoaOutline.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(verdictText, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.ExtraBold, color = EspressoInk)
+                        Text(
+                            text = "Room: ${diagnostics.roomCode.ifBlank { "-" }}  •  UID: $maskedUid",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = com.example.ui.theme.CocoaMuted
+                        )
+                        Text(
+                            text = "ICE: ${diagnostics.iceState}  •  Gathering: ${diagnostics.iceGatheringState}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = EspressoInk
+                        )
+                        Text(
+                            text = "Path: ${diagnostics.localCandidateType} -> ${diagnostics.remoteCandidateType}  •  RTT: ${diagnostics.rttMs} ms",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = EspressoInk
+                        )
+                        Text(
+                            text = "Channels: ${diagnostics.dataChannelStates}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = EspressoInk
+                        )
+                        Text(
+                            text = "Packets TX/RX: ${diagnostics.packetsSent}/${diagnostics.packetsReceived} (${diagnostics.bytesSent}/${diagnostics.bytesReceived} B)  •  Rej: ${diagnostics.rejectedPacketsCount}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = EspressoInk
+                        )
+                        Text(
+                            text = "Last Snapshot Tick: ${diagnostics.lastSnapshotTick}  •  Peers: ${diagnostics.hostPeerSummary.ifBlank { "-" }}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = EspressoInk
+                        )
+                        Text(
+                            text = "Voice: ${diagnostics.voiceState.ifBlank { if (localMicEnabled) "Mic ON" else "Idle" }}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = EspressoInk
+                        )
+                        val talkingList = speakers.values.filter { it.speaking }.joinToString(", ") { it.displayName }
+                        if (talkingList.isNotBlank()) {
+                            Text(
+                                text = "Speaking now: $talkingList",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = com.example.ui.theme.BasilGreen
+                            )
+                        }
+                        if (!diagnostics.lastError.isNullOrBlank()) {
+                            Text(
+                                text = "Last notice: ${diagnostics.lastError}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = com.example.ui.theme.FlameTerracotta
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OvercookedTactileButton(
+                        text = "Retry Direct P2P",
+                        color = FlameTerracotta,
+                        height = 48.dp,
+                        tag = "diag_retry_p2p_button",
+                        modifier = Modifier.weight(1f),
+                        onClick = onRetryConnection
+                    )
+                    OvercookedTactileButton(
+                        text = "Close",
+                        color = com.example.ui.theme.BasilGreen,
+                        height = 48.dp,
+                        tag = "diag_close_button",
+                        modifier = Modifier.weight(0.75f),
+                        onClick = onDismiss
+                    )
+                }
+            }
+        }
+    }
+}
+

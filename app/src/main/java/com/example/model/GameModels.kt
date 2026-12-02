@@ -533,7 +533,12 @@ data class ChefEntity(
     var teleportCooldown: Float = 0f,
     var knockVx: Float = 0f,
     var knockVz: Float = 0f,
-    var bumpCooldown: Float = 0f
+    var bumpCooldown: Float = 0f,
+    var remoteTargetX: Float = x,
+    var remoteTargetZ: Float = z,
+    var remoteTargetYaw: Float = facingYaw,
+    var hasRemoteTarget: Boolean = false,
+    var lastAckedInputSeq: Long = 0L
 )
 
 data class OrderTicket(

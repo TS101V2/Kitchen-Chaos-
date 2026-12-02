@@ -128,11 +128,13 @@ fun GameScreen(viewModel: KitchenViewModel) {
     var pauseOpen by remember { mutableStateOf(false) }
     var settingsOpen by remember { mutableStateOf(false) }
     var chatOpen by remember { mutableStateOf(false) }
+    var diagnosticsOpen by remember { mutableStateOf(false) }
     var chatDraft by remember { mutableStateOf("") }
     var kickoffText by remember(activeSim) { mutableStateOf<String?>(null) }
 
     BackHandler {
         when {
+            diagnosticsOpen -> diagnosticsOpen = false
             settingsOpen -> settingsOpen = false
             guideOpen -> {
                 guideInfo?.level?.id?.let { viewModel.markGuideSeen(it) }
@@ -157,6 +159,7 @@ fun GameScreen(viewModel: KitchenViewModel) {
     val bgmMuted by viewModel.bgmMuted.collectAsStateWithLifecycle()
     val lastShiftReward by viewModel.lastShiftReward.collectAsStateWithLifecycle()
     val micEnabled by viewModel.voiceChat.micEnabled.collectAsStateWithLifecycle()
+    val speakerStates by viewModel.voiceChat.speakerStates.collectAsStateWithLifecycle()
     val messages by viewModel.chatMessages.collectAsStateWithLifecycle()
     val netDiagnostics by viewModel.networkDiagnostics.collectAsStateWithLifecycle()
     val p2pError by viewModel.directP2PFailedMessage.collectAsStateWithLifecycle()
@@ -237,7 +240,10 @@ fun GameScreen(viewModel: KitchenViewModel) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> glView.onResume()
-                Lifecycle.Event.ON_PAUSE -> glView.onPause()
+                Lifecycle.Event.ON_PAUSE -> {
+                    glView.onPause()
+                    viewModel.onAppPaused()
+                }
                 else -> Unit
             }
         }
@@ -370,15 +376,19 @@ fun GameScreen(viewModel: KitchenViewModel) {
                     }
                 }
 
-                // WebRTC Direct P2P Status Pill
+                // WebRTC Direct P2P Status Pill (clickable for live Multiplayer & Voice diagnostics)
                 if (!hud.isSoloMode) {
+                    val anyRemoteSpeaking = speakerStates.values.any { it.speaking }
                     Surface(
                         color = Color(0xE0261712),
                         shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.2.dp, if (netDiagnostics.isDirectConnected) BasilGreen else FlameTerracotta)
+                        border = BorderStroke(1.2.dp, if (netDiagnostics.isDirectConnected) BasilGreen else FlameTerracotta),
+                        modifier = Modifier
+                            .clickable { diagnosticsOpen = true }
+                            .testTag("game_p2p_diagnostics_pill")
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
@@ -393,6 +403,14 @@ fun GameScreen(viewModel: KitchenViewModel) {
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White
                             )
+                            if (anyRemoteSpeaking) {
+                                Text(
+                                    text = "VOX",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = SaffronGold
+                                )
+                            }
                         }
                     }
                 }
@@ -1018,6 +1036,16 @@ fun GameScreen(viewModel: KitchenViewModel) {
                         Text("Dismiss", color = CocoaMuted)
                     }
                 }
+            )
+        }
+
+        if (diagnosticsOpen && !hud.isSoloMode) {
+            MultiplayerDiagnosticsDialog(
+                diagnostics = netDiagnostics,
+                speakers = speakerStates,
+                localMicEnabled = micEnabled,
+                onRetryConnection = { viewModel.retryDirectP2PConnection() },
+                onDismiss = { diagnosticsOpen = false }
             )
         }
     }

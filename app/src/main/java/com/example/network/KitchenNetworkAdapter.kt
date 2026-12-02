@@ -22,9 +22,11 @@ interface KitchenNetworkAdapter {
 
     fun sendUnreliableToHost(packetJson: String)
     fun sendReliableToHost(packetJson: String)
+    fun sendVoiceToHost(packetJson: String)
 
     fun broadcastUnreliableToClients(packetJson: String)
     fun broadcastReliableToClients(packetJson: String)
+    fun broadcastVoiceToClients(packetJson: String, excludeUid: String? = null)
     fun sendReliableToClient(clientUid: String, packetJson: String)
 
     fun getDiagnostics(): ConnectionDiagnostics

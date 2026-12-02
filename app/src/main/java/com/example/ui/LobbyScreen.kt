@@ -53,6 +53,7 @@ import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -66,6 +67,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.model.ChefOutfit
@@ -90,14 +94,14 @@ private val QUICK_CALLOUTS = listOf(
 
 @Composable
 fun LobbyScreen(viewModel: KitchenViewModel) {
-    BackHandler { viewModel.leaveCurrentRoom() }
-
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val room by viewModel.activeRoom.collectAsStateWithLifecycle()
     val roomCodeFallback by viewModel.activeRoomCode.collectAsStateWithLifecycle()
     val players by viewModel.roomPlayers.collectAsStateWithLifecycle()
     val messages by viewModel.chatMessages.collectAsStateWithLifecycle()
-    val voicePackets by viewModel.voicePackets.collectAsStateWithLifecycle()
+    val speakerStates by viewModel.voiceChat.speakerStates.collectAsStateWithLifecycle()
+    val netDiagnostics by viewModel.networkDiagnostics.collectAsStateWithLifecycle()
 
     val micEnabled by viewModel.voiceChat.micEnabled.collectAsStateWithLifecycle()
     val speakerMuted by viewModel.voiceChat.speakerMuted.collectAsStateWithLifecycle()
@@ -106,6 +110,23 @@ fun LobbyScreen(viewModel: KitchenViewModel) {
     var chatInput by remember { mutableStateOf("") }
     var micPermissionError by remember { mutableStateOf(false) }
     var copiedNotice by remember { mutableStateOf(false) }
+    var diagnosticsOpen by remember { mutableStateOf(false) }
+
+    BackHandler {
+        if (diagnosticsOpen) diagnosticsOpen = false else viewModel.leaveCurrentRoom()
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) {
+                viewModel.onAppPaused()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -201,6 +222,38 @@ fun LobbyScreen(viewModel: KitchenViewModel) {
                             fontWeight = FontWeight.Bold,
                             color = CocoaMuted
                         )
+                        Surface(
+                            color = Color(0xFFFFF4E6),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(
+                                1.2.dp,
+                                if (netDiagnostics.isDirectConnected) BasilGreen else FlameTerracotta
+                            ),
+                            modifier = Modifier
+                                .clickable { diagnosticsOpen = true }
+                                .testTag("lobby_p2p_status_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .background(
+                                            if (netDiagnostics.isDirectConnected) BasilGreen else FlameTerracotta,
+                                            CircleShape
+                                        )
+                                )
+                                Text(
+                                    text = if (netDiagnostics.isDirectConnected) "P2P ${netDiagnostics.rttMs}ms" else "P2P: ${netDiagnostics.iceState}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = EspressoInk
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -327,9 +380,9 @@ fun LobbyScreen(viewModel: KitchenViewModel) {
                             } else {
                                 LazyColumn(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                                     items(players, key = { it.userId }) { p ->
-                                        val pkt = voicePackets.firstOrNull { it.userId == p.userId }
+                                        val remoteVoice = speakerStates[p.userId]
                                         val isTalking = (p.userId == viewModel.currentUserId && micEnabled && localMicLevel > 0.08f) ||
-                                            (pkt?.speaking == true)
+                                            (remoteVoice?.speaking == true)
                                         val color = when (p.colorIndex.toInt() % 4) {
                                             0 -> Color(0xFFE63946)
                                             1 -> Color(0xFF3A86FF)
@@ -565,6 +618,16 @@ fun LobbyScreen(viewModel: KitchenViewModel) {
                     }
                 }
             }
+        }
+
+        if (diagnosticsOpen) {
+            MultiplayerDiagnosticsDialog(
+                diagnostics = netDiagnostics,
+                speakers = speakerStates,
+                localMicEnabled = micEnabled,
+                onRetryConnection = { viewModel.retryDirectP2PConnection() },
+                onDismiss = { diagnosticsOpen = false }
+            )
         }
     }
 }
