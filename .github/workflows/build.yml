@@ -204,7 +204,7 @@ jobs:
   # Pushing a tag like v1.1.0 creates a GitHub Release with APKs and updates Firebase /appConfig/release (if configured)
   release:
     name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) || github.event_name == 'workflow_dispatch'
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -225,18 +225,21 @@ jobs:
         id: gh_release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v1.0.{0}', github.run_number) }}
+          name: ${{ startsWith(github.ref, 'refs/tags/v') && format('Kitchen Chaos {0}', github.ref_name) || format('Kitchen Chaos v1.0.{0}', github.run_number) }}
           files: apks/*.apk
           body: |
             <!-- versionCode:${{ github.run_number }} -->
-            **Kitchen Chaos** release `${{ github.ref_name }}` (build `${{ github.run_number }}`).
+            **Kitchen Chaos** automated release build `${{ github.run_number }}`.
           generate_release_notes: true
+          make_latest: true
 
       # Optional: Add FIREBASE_SERVICE_ACCOUNT secret (Firebase Admin JSON) to sync /appConfig/release automatically on tag push
       - name: Sync release metadata to Firebase Firestore
         if: ${{ env.FIREBASE_SYNC_SET == 'true' }}
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v1.0.{0}', github.run_number) }}
           VERSION_CODE: ${{ github.run_number }}
           GITHUB_REPO_FULL: ${{ github.repository }}
         run: |

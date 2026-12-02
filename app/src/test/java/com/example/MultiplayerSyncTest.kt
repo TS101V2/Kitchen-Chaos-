@@ -493,9 +493,14 @@ class MultiplayerSyncTest {
             helloPacket = guestHello,
             onConnected = { ack, _, _, _ ->
                 connectedAck = ack
+                if (!ack.accepted) {
+                    org.junit.Assert.fail("Handshake rejected by host with reason: '${ack.reason}'")
+                }
                 connectedLatch.countDown()
             },
-            onDisconnected = {},
+            onDisconnected = { reason ->
+                org.junit.Assert.fail("Guest failed to connect: $reason")
+            },
             onPacketReceived = { _, json, reliable ->
                 guestReceivedPackets.add(json to reliable)
                 if (json.contains(LobbyStatePacket.TYPE)) {
