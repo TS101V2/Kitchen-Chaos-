@@ -21,6 +21,18 @@ class LocalOfflineStore(context: Context) {
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    fun getOrCreateOfflineUid(): String {
+        val existing = prefs.getString(KEY_OFFLINE_UID, null)
+        if (!existing.isNullOrBlank()) return existing
+        val generated = "local_" + java.util.UUID.randomUUID().toString()
+            .replace("-", "")
+            .take(8)
+        prefs.edit().putString(KEY_OFFLINE_UID, generated).apply()
+        return generated
+    }
+
+    private val deviceOfflineUid: String by lazy { getOrCreateOfflineUid() }
+
     private val _profileFlow = MutableStateFlow<UserProfile?>(loadStoredProfileOrNull())
     private val _progressFlow = MutableStateFlow<List<LevelProgress>>(loadProgressList())
 
@@ -29,10 +41,11 @@ class LocalOfflineStore(context: Context) {
     fun observeLevelProgress(): Flow<List<LevelProgress>> = _progressFlow.asStateFlow()
 
     fun ensureUserProfile(defaultName: String): UserProfile {
-        val cleanName = defaultName.trim().take(40).ifBlank { "Head Chef" }
+        val cleanName = defaultName.trim().take(40).ifBlank { "Chef" }
+        val uid = deviceOfflineUid
         val current = _profileFlow.value ?: loadStoredProfileOrNull() ?: UserProfile(
-            id = OFFLINE_UID,
-            userId = OFFLINE_UID,
+            id = uid,
+            userId = uid,
             displayName = cleanName
         )
         saveProfile(current)
@@ -115,7 +128,7 @@ class LocalOfflineStore(context: Context) {
 
         val updatedProg = LevelProgress(
             id = levelId,
-            userId = OFFLINE_UID,
+            userId = deviceOfflineUid,
             levelId = levelId,
             stars = bestStars,
             highScore = maxOf(prev?.highScore ?: 0L, safeScore.toLong()),
@@ -163,9 +176,9 @@ class LocalOfflineStore(context: Context) {
             )
             val claimed = obj.optJSONArray("dailyClaimedIds").toStringList(emptyList())
             UserProfile(
-                id = OFFLINE_UID,
-                userId = OFFLINE_UID,
-                displayName = obj.optString("displayName", "Head Chef").ifBlank { "Head Chef" },
+                id = deviceOfflineUid,
+                userId = deviceOfflineUid,
+                displayName = obj.optString("displayName", "Chef ${deviceOfflineUid.takeLast(4).uppercase()}").ifBlank { "Chef" },
                 chefSkinId = obj.optString("chefSkinId", "classic_toque"),
                 equippedOutfitId = obj.optString("equippedOutfitId", "classic_apron"),
                 equippedTrailId = obj.optString("equippedTrailId", "trail_flour"),
@@ -217,7 +230,7 @@ class LocalOfflineStore(context: Context) {
                         add(
                             LevelProgress(
                                 id = levelId,
-                                userId = OFFLINE_UID,
+                                userId = deviceOfflineUid,
                                 levelId = levelId,
                                 stars = obj.optLong("stars", 0L),
                                 highScore = obj.optLong("highScore", 0L),
@@ -260,6 +273,7 @@ class LocalOfflineStore(context: Context) {
     companion object {
         const val OFFLINE_UID = "offline_chef"
         private const val PREFS_NAME = "kitchen_chaos_offline_store"
+        private const val KEY_OFFLINE_UID = "offline_device_uid"
         private const val KEY_PROFILE = "offline_profile_json"
         private const val KEY_PROGRESS = "offline_progress_json"
     }

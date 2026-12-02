@@ -65,6 +65,32 @@ fun getAppSigningSha1(context: Context): String? = runCatching {
     digest.joinToString(":") { byte -> "%02X".format(byte) }
 }.getOrNull()
 
+fun isFirebaseValuesValid(
+    clientId: String,
+    googleAppId: String,
+    apiKey: String = ""
+): Boolean {
+    if (clientId.isBlank() ||
+        clientId == "placeholder-web-client-id" ||
+        clientId.startsWith("123456789012-abcdefghijklmnopqrstuvwxyz")
+    ) {
+        return false
+    }
+    if (googleAppId.isBlank() ||
+        googleAppId.contains("000000000000") ||
+        googleAppId.contains(":123456789012:") ||
+        googleAppId.contains("1234567890123456789012")
+    ) {
+        return false
+    }
+    if (apiKey.contains("DummyKey", ignoreCase = true) ||
+        apiKey.contains("placeholder", ignoreCase = true)
+    ) {
+        return false
+    }
+    return true
+}
+
 fun isFirebaseConfigured(context: Context): Boolean {
     val appCtx = context.applicationContext ?: context
     val initialized = try {
@@ -78,7 +104,6 @@ fun isFirebaseConfigured(context: Context): Boolean {
     } catch (_: Exception) {
         ""
     }
-    if (clientId.isBlank() || clientId == "placeholder-web-client-id") return false
     val appIdRes = appCtx.resources.getIdentifier("google_app_id", "string", appCtx.packageName)
     if (appIdRes == 0) return false
     val googleAppId = try {
@@ -86,7 +111,11 @@ fun isFirebaseConfigured(context: Context): Boolean {
     } catch (_: Exception) {
         ""
     }
-    return googleAppId.isNotBlank() && !googleAppId.contains("000000000000")
+    val apiKeyRes = appCtx.resources.getIdentifier("google_api_key", "string", appCtx.packageName)
+    val apiKey = if (apiKeyRes != 0) {
+        runCatching { appCtx.getString(apiKeyRes) }.getOrDefault("")
+    } else ""
+    return isFirebaseValuesValid(clientId, googleAppId, apiKey)
 }
 
 fun safeCurrentFirebaseUser(context: Context): FirebaseUser? {

@@ -33,6 +33,10 @@ data class ConnectionDiagnostics(
     val lastSnapshotTick: Long = 0L,
     val rejectedPacketsCount: Long = 0L,
     val voiceState: String = "Idle",
+    val voiceReady: Boolean = false,
+    val hostDirectAddress: String = "",
+    val upnpStatus: String = "Not Checked",
+    val lanBroadcastActive: Boolean = false,
     val hostPeerSummary: String = "",
     val connectionDurationSec: Long = 0L,
     val lastError: String? = null
@@ -51,8 +55,8 @@ data class ConnectionDiagnostics(
         !isActiveLink && lastError != null -> "Connection Failed: $lastError"
         !isActiveLink && (iceState == "Checking" || iceState == "Connecting" || iceState == "Reconnecting") ->
             "Connecting (${connectionPathType.ifBlank { iceState }})..."
-        isRelayed -> "TURN Relay (${rttMs}ms • ${"%.1f".format(packetLossPct)}% loss)"
-        isActiveLink -> "Direct P2P (${rttMs}ms • ${"%.1f".format(packetLossPct)}% loss)"
-        else -> "P2P $iceState"
+        isRelayed -> "${connectionPathType.ifBlank { "Relay" }} (${rttMs}ms • ${"%.1f".format(packetLossPct)}% loss)"
+        isActiveLink -> "${connectionPathType.ifBlank { "Direct Host" }} (${rttMs}ms • ${"%.1f".format(packetLossPct)}% loss)"
+        else -> "${connectionPathType.ifBlank { "Host" }}: $iceState"
     }
 }

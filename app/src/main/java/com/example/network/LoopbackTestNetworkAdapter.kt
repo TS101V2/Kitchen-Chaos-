@@ -67,7 +67,8 @@ class LoopbackTestNetworkAdapter(
             relayStatus = "Loopback Test Mode",
             isConnected = true,
             isDirectConnected = true,
-            isRelayed = false
+            isRelayed = false,
+            voiceReady = true
         )
         onDiagnosticsUpdated(diagnostics)
     }
@@ -107,7 +108,8 @@ class LoopbackTestNetworkAdapter(
             relayStatus = "Loopback Test Mode",
             isConnected = true,
             isDirectConnected = true,
-            isRelayed = false
+            isRelayed = false,
+            voiceReady = true
         )
         onDiagnosticsUpdated(diagnostics)
         onConnected()
@@ -182,6 +184,7 @@ class LoopbackTestNetworkAdapter(
             isConnected = false,
             isDirectConnected = false,
             isRelayed = false,
+            voiceReady = false,
             connectedClients = 0
         )
         onDiagnosticsUpdatedCb?.invoke(diagnostics)

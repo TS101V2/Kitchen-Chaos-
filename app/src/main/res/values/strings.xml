@@ -6,11 +6,11 @@
     <string name="solo_campaign_title">Solo Campaign</string>
     <string name="solo_campaign_subtitle">Tag-team 2 chefs across 24 3D kitchens</string>
     <string name="online_multiplayer_title">Online Multiplayer</string>
-    <string name="online_multiplayer_subtitle">Host or join a room with live voice &amp; chat</string>
+    <string name="online_multiplayer_subtitle">Host on your phone or join via Wi-Fi, Code &amp; IP</string>
     <string name="wardrobe_title">Chef Shop &amp; Style</string>
     <string name="host_room_cta">Host Kitchen</string>
-    <string name="join_by_code_cta">Connect by Code</string>
-    <string name="public_rooms_title">Live Public Kitchens</string>
+    <string name="join_by_code_cta">Join by Code or IP</string>
+    <string name="public_rooms_title">Cloud Public Kitchens</string>
     <string name="voice_chat_label">Voice Chat</string>
     <string name="text_chat_label">Kitchen Chat</string>
     <string name="start_kitchen_cta">Start Kitchen!</string>

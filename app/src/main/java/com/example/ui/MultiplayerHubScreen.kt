@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.AddCircle
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -39,6 +40,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -56,11 +58,13 @@ import com.example.R
 import com.example.model.LevelCatalog
 import com.example.model.MultiplayerRoom
 import com.example.model.WorldTheme
+import com.example.network.DiscoveredKitchen
 import com.example.ui.theme.BasilGreen
 import com.example.ui.theme.CocoaMuted
 import com.example.ui.theme.CocoaOutline
 import com.example.ui.theme.EspressoInk
 import com.example.ui.theme.FlameTerracotta
+import com.example.ui.theme.SaffronGold
 import com.example.ui.theme.WarmCardLight
 
 @Composable
@@ -68,6 +72,7 @@ fun MultiplayerHubScreen(viewModel: KitchenViewModel) {
     BackHandler { viewModel.navigateTo(AppScreen.MENU) }
 
     val publicRoomsUi by viewModel.publicRoomsState.collectAsStateWithLifecycle()
+    val discoveredKitchens by viewModel.discoveredKitchens.collectAsStateWithLifecycle()
     val busy by viewModel.busy.collectAsStateWithLifecycle()
     val statusMsg by viewModel.statusMessage.collectAsStateWithLifecycle()
     val profile = viewModel.currentProfile()
@@ -80,6 +85,20 @@ fun MultiplayerHubScreen(viewModel: KitchenViewModel) {
     var hostLevel by rememberSaveable { mutableIntStateOf(0) }
     var publicRoom by rememberSaveable { mutableStateOf(true) }
     var maxPlayers by rememberSaveable { mutableIntStateOf(4) }
+    var selectedHostMode by rememberSaveable {
+        mutableStateOf(if (viewModel.canUseCloudRooms) HostMode.HYBRID else HostMode.HYBRID)
+    }
+
+    DisposableEffect(selectedTab) {
+        if (selectedTab == 0) {
+            viewModel.startLanDiscovery()
+        } else {
+            viewModel.stopLanDiscovery()
+        }
+        onDispose {
+            viewModel.stopLanDiscovery()
+        }
+    }
 
     OvercookedBackdrop {
         Column(
@@ -190,15 +209,15 @@ fun MultiplayerHubScreen(viewModel: KitchenViewModel) {
                                     )
                                 }
                                 Text(
-                                    text = "Enter your friend's 6-character kitchen code to jump right into their lobby.",
+                                    text = "Enter a 6-character code, Wi-Fi/UPnP IP:Port (e.g. 192.168.1.42:41234), or invite link.",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = CocoaMuted
                                 )
                                 Spacer(modifier = Modifier.height(4.dp))
                                 OutlinedTextField(
                                     value = joinCodeInput,
-                                    onValueChange = { joinCodeInput = it.uppercase().take(8) },
-                                    label = { Text("Room Code (e.g. CHEF42)") },
+                                    onValueChange = { if (it.length <= 160) joinCodeInput = it },
+                                    label = { Text("Room Code, IP:Port, or Invite Link") },
                                     singleLine = true,
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -213,54 +232,153 @@ fun MultiplayerHubScreen(viewModel: KitchenViewModel) {
                                 height = 50.dp,
                                 tag = "connect_code_button",
                                 modifier = Modifier.fillMaxWidth(),
-                                onClick = { viewModel.joinRoomByCode(joinCodeInput) }
+                                onClick = { viewModel.joinRoomByCodeOrAddress(joinCodeInput) }
                             )
                         }
                     }
 
-                    // Right: Live Public Kitchens Browser
+                    // Right: Nearby Wi-Fi / Hotspot + Cloud Public Kitchens Browser
                     OvercookedPanel(
                         modifier = Modifier
                             .weight(1.15f)
                             .fillMaxHeight()
                     ) {
-                        Column(
+                        LazyColumn(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .padding(14.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text(
-                                text = stringResource(R.string.public_rooms_title),
-                                style = MaterialTheme.typography.titleLarge,
-                                color = EspressoInk
-                            )
-                            when (val ui = publicRoomsUi) {
-                                is UiState.Loading -> {
-                                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                        CircularProgressIndicator()
+                            item {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(Icons.Filled.Wifi, contentDescription = null, tint = BasilGreen, modifier = Modifier.size(18.dp))
+                                        Text(
+                                            text = "Nearby Wi-Fi / Hotspot",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            color = EspressoInk
+                                        )
+                                    }
+                                    Surface(
+                                        color = BasilGreen.copy(alpha = 0.14f),
+                                        shape = RoundedCornerShape(8.dp)
+                                    ) {
+                                        Text(
+                                            text = if (discoveredKitchens.isEmpty()) "Scanning..." else "${discoveredKitchens.size} Found",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = BasilGreen,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                        )
                                     }
                                 }
-                                is UiState.Error -> {
-                                    Text(ui.message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+                            }
+
+                            if (discoveredKitchens.isEmpty()) {
+                                item {
+                                    Surface(
+                                        color = Color(0xFFFFF4E6),
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(1.dp, CocoaOutline.copy(alpha = 0.35f)),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            text = "No nearby Wi-Fi or hotspot kitchens detected yet. Ask your friend to tap Host Kitchen on the same Wi-Fi or mobile hotspot.",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = CocoaMuted,
+                                            modifier = Modifier.padding(10.dp)
+                                        )
+                                    }
                                 }
-                                is UiState.Success -> {
-                                    if (ui.data.isEmpty()) {
-                                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                                Icon(Icons.Filled.Groups, contentDescription = null, tint = CocoaMuted, modifier = Modifier.size(36.dp))
-                                                Spacer(modifier = Modifier.height(6.dp))
-                                                Text("No open public kitchens right now.", style = MaterialTheme.typography.titleMedium, color = EspressoInk)
-                                                Text("Switch to Host Kitchen to start a room!", style = MaterialTheme.typography.bodyMedium, color = CocoaMuted)
+                            } else {
+                                items(
+                                    discoveredKitchens,
+                                    key = { "lan_${it.endpoint.roomCode}_${it.endpoint.primaryLanIp()}_${it.endpoint.tcpPort}" }
+                                ) { discovered ->
+                                    DiscoveredKitchenRow(
+                                        discovered = discovered,
+                                        busy = busy,
+                                        onJoin = { viewModel.joinDiscoveredKitchen(discovered) }
+                                    )
+                                }
+                            }
+
+                            item {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = stringResource(R.string.public_rooms_title),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = EspressoInk
+                                )
+                            }
+
+                            if (!viewModel.canUseCloudRooms) {
+                                item {
+                                    Surface(
+                                        color = Color(0xFFFFF4E6),
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(1.dp, CocoaOutline.copy(alpha = 0.35f)),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            text = "Cloud Public browser is optional and requires Google Sign-In. Local Wi-Fi, UPnP IP:Port, and Relay codes work right away!",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = CocoaMuted,
+                                            modifier = Modifier.padding(10.dp)
+                                        )
+                                    }
+                                }
+                            } else {
+                                when (val ui = publicRoomsUi) {
+                                    is UiState.Loading -> {
+                                        item {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(vertical = 12.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                CircularProgressIndicator(modifier = Modifier.size(24.dp))
                                             }
                                         }
-                                    } else {
-                                        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            items(ui.data, key = { it.roomCode }) { room ->
+                                    }
+                                    is UiState.Error -> {
+                                        item {
+                                            Text(ui.message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+                                        }
+                                    }
+                                    is UiState.Success -> {
+                                        if (ui.data.isEmpty()) {
+                                            item {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(vertical = 10.dp),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                                        Icon(Icons.Filled.Groups, contentDescription = null, tint = CocoaMuted, modifier = Modifier.size(28.dp))
+                                                        Spacer(modifier = Modifier.height(4.dp))
+                                                        Text("No open cloud kitchens right now.", style = MaterialTheme.typography.titleSmall, color = EspressoInk)
+                                                        Text("Use Host Kitchen or Nearby Wi-Fi to play instantly!", style = MaterialTheme.typography.labelSmall, color = CocoaMuted)
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            items(ui.data, key = { "cloud_${it.roomCode}" }) { room ->
                                                 PublicRoomRow(
                                                     room = room,
                                                     busy = busy,
-                                                    onJoin = { viewModel.joinRoomByCode(room.roomCode) }
+                                                    onJoin = { viewModel.joinRoomByCodeOrAddress(room.roomCode) }
                                                 )
                                             }
                                         }
@@ -291,7 +409,7 @@ fun MultiplayerHubScreen(viewModel: KitchenViewModel) {
                                 .padding(14.dp),
                             verticalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 OutlinedTextField(
                                     value = roomName,
                                     onValueChange = { if (it.length <= 40) roomName = it },
@@ -301,31 +419,64 @@ fun MultiplayerHubScreen(viewModel: KitchenViewModel) {
                                         .fillMaxWidth()
                                         .testTag("host_room_name_input")
                                 )
+                                Text("Host Connection Mode", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = EspressoInk)
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Column {
-                                        Text("Public Lobby", style = MaterialTheme.typography.titleMedium, color = EspressoInk)
-                                        Text(
-                                            text = if (publicRoom) "Visible in Public Browser" else "Code-only private room",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = CocoaMuted
+                                    HostMode.entries.forEach { mode ->
+                                        val allowed = mode != HostMode.CLOUD_PUBLIC || viewModel.canUseCloudRooms
+                                        FilterChip(
+                                            selected = selectedHostMode == mode,
+                                            enabled = allowed,
+                                            onClick = { selectedHostMode = mode },
+                                            label = {
+                                                Text(
+                                                    text = when (mode) {
+                                                        HostMode.HYBRID -> "Hybrid"
+                                                        HostMode.LAN_ONLY -> "Wi-Fi / LAN"
+                                                        HostMode.CLOUD_PUBLIC -> "Cloud Public"
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            },
+                                            modifier = Modifier.testTag("host_mode_${mode.name.lowercase()}")
                                         )
                                     }
-                                    Switch(
-                                        checked = publicRoom,
-                                        onCheckedChange = { publicRoom = it },
-                                        modifier = Modifier.testTag("host_public_switch")
-                                    )
+                                }
+                                Text(
+                                    text = selectedHostMode.subtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = CocoaMuted
+                                )
+                                if (selectedHostMode != HostMode.LAN_ONLY && viewModel.canUseCloudRooms) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column {
+                                            Text("Public Browser", style = MaterialTheme.typography.titleSmall, color = EspressoInk)
+                                            Text(
+                                                text = if (publicRoom) "Visible in Cloud Browser" else "Code / IP invite only",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = CocoaMuted
+                                            )
+                                        }
+                                        Switch(
+                                            checked = publicRoom,
+                                            onCheckedChange = { publicRoom = it },
+                                            modifier = Modifier.testTag("host_public_switch")
+                                        )
+                                    }
                                 }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text("Max Chefs", style = MaterialTheme.typography.titleMedium, color = EspressoInk)
+                                    Text("Max Chefs", style = MaterialTheme.typography.titleSmall, color = EspressoInk)
                                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                         listOf(2, 3, 4).forEach { cap ->
                                             FilterChip(
@@ -339,14 +490,21 @@ fun MultiplayerHubScreen(viewModel: KitchenViewModel) {
                             }
 
                             OvercookedTactileButton(
-                                text = if (busy) "Creating..." else stringResource(R.string.host_room_cta),
+                                text = if (busy) "Starting Host..." else stringResource(R.string.host_room_cta),
                                 color = BasilGreen,
                                 enabled = !busy && roomName.isNotBlank(),
                                 height = 50.dp,
                                 tag = "create_host_room_button",
                                 modifier = Modifier.fillMaxWidth(),
                                 onClick = {
-                                    viewModel.hostNewRoom(roomName, hostWorld, hostLevel, publicRoom, maxPlayers)
+                                    viewModel.hostNewRoom(
+                                        roomName = roomName,
+                                        worldIndex = hostWorld,
+                                        levelIndex = hostLevel,
+                                        publicRoom = publicRoom && selectedHostMode != HostMode.LAN_ONLY,
+                                        maxPlayers = maxPlayers,
+                                        hostMode = selectedHostMode
+                                    )
                                 }
                             )
                         }
@@ -442,8 +600,80 @@ private fun PublicRoomRow(
                 text = "Join",
                 color = FlameTerracotta,
                 enabled = !busy && room.playerCount < room.maxPlayers,
-                height = 38.dp,
+                height = 48.dp,
                 tag = "join_room_${room.roomCode}",
+                onClick = onJoin
+            )
+        }
+    }
+}
+
+@Composable
+private fun DiscoveredKitchenRow(
+    discovered: DiscoveredKitchen,
+    busy: Boolean,
+    onJoin: () -> Unit
+) {
+    val ep = discovered.endpoint
+    val level = LevelCatalog.get(ep.worldIndex, ep.levelIndex)
+    val addrLabel = if (ep.primaryLanIp().isNotBlank() && ep.tcpPort > 0) {
+        "${ep.primaryLanIp()}:${ep.tcpPort}"
+    } else {
+        ep.roomCode
+    }
+    Surface(
+        color = Color(0xFFEAF7EB),
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.5.dp, BasilGreen.copy(alpha = 0.7f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("lan_room_${ep.roomCode}")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Surface(color = BasilGreen, shape = RoundedCornerShape(5.dp)) {
+                        Text(
+                            text = "LAN",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                        )
+                    }
+                    Text(
+                        text = ep.roomName,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = EspressoInk,
+                        maxLines = 1
+                    )
+                }
+                Text(
+                    text = "${ep.hostName} • ${level.title} • ${ep.playerCount}/${ep.maxPlayers} Chefs",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = CocoaMuted
+                )
+                Text(
+                    text = "$addrLabel • ${discovered.discoveredVia}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = BasilGreen
+                )
+            }
+            OvercookedTactileButton(
+                text = "Join",
+                color = BasilGreen,
+                enabled = !busy && ep.playerCount < ep.maxPlayers,
+                height = 48.dp,
+                tag = "join_lan_${ep.roomCode}",
                 onClick = onJoin
             )
         }

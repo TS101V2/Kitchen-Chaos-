@@ -404,7 +404,13 @@ fun GameScreen(viewModel: KitchenViewModel) {
                             )
                             Text(
                                 text = when {
-                                    netDiagnostics.isRelayed -> "TURN ${netDiagnostics.rttMs}ms"
+                                    netDiagnostics.isRelayed -> "Relay ${netDiagnostics.rttMs}ms"
+                                    netDiagnostics.isActiveLink && netDiagnostics.connectionPathType.contains("LAN", ignoreCase = true) ->
+                                        "LAN ${netDiagnostics.rttMs}ms"
+                                    netDiagnostics.isActiveLink && netDiagnostics.connectionPathType.contains("Host", ignoreCase = true) ->
+                                        "Host ${netDiagnostics.rttMs}ms"
+                                    netDiagnostics.isActiveLink && netDiagnostics.connectionPathType.contains("Direct", ignoreCase = true) ->
+                                        "Direct ${netDiagnostics.rttMs}ms"
                                     netDiagnostics.isActiveLink -> "P2P ${netDiagnostics.rttMs}ms"
                                     else -> netDiagnostics.iceState
                                 },
@@ -1030,7 +1036,7 @@ fun GameScreen(viewModel: KitchenViewModel) {
                 },
                 text = {
                     Text(
-                        text = "${p2pError}\n\nKitchen Chaos connects directly to the host device via STUN and automatically falls back to TURN relay when symmetric NAT or carrier firewalls block hole punching. Tap Reconnect to trigger a fresh ICE negotiation.",
+                        text = "${p2pError}\n\nKitchen Chaos runs the game server directly on the host device over local Wi-Fi, UPnP Direct IP:Port, or Relay fallback when symmetric mobile carrier NAT blocks direct sockets. Tap Reconnect Now to re-establish the host link.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = EspressoInk
                     )

@@ -332,7 +332,24 @@ class KitchenSimulation(
 
     private fun syncRosterInternal(roomPlayers: List<RoomPlayer>, localTrail: ChefTrail) {
         if (roomPlayers.isEmpty()) return
+        val snapshotActiveOnGuest = !isHostAuthoritative && lastAppliedSnapshotTick >= 0L && chefs.isNotEmpty()
         val existingMap = chefs.associateBy { it.id }
+        if (snapshotActiveOnGuest) {
+            for (rp in roomPlayers) {
+                val idx = chefs.indexOfFirst { it.id == rp.userId }
+                if (idx >= 0) {
+                    val prev = chefs[idx]
+                    chefs[idx] = prev.copy(
+                        name = rp.displayName.ifBlank { prev.name },
+                        skin = ChefSkin.fromId(rp.chefSkinId),
+                        outfit = ChefOutfit.fromId(rp.equippedOutfitId),
+                        trail = if (rp.userId == localChefId) localTrail else prev.trail,
+                        colorIndex = rp.colorIndex.toInt().coerceIn(0, 3)
+                    )
+                }
+            }
+            return
+        }
         val updated = mutableListOf<ChefEntity>()
         for ((idx, rp) in roomPlayers.withIndex()) {
             val prev = existingMap[rp.userId]
@@ -2351,6 +2368,10 @@ class KitchenSimulation(
         val snap = latestHostSnapshot
         latestHostSnapshot = null
         return snap
+    }
+
+    fun exportWorldSnapshotSafe(): WorldSnapshotPacket = synchronized(simLock) {
+        exportWorldSnapshot(maxOf(1L, tickCount))
     }
 
     fun consumeLatestOutboundInput(): PlayerInputPacket? {

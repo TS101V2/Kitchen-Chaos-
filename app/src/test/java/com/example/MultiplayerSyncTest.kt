@@ -2,6 +2,7 @@ package com.example
 
 import com.example.audio.SoundEffectsEngine
 import com.example.audio.VoiceFrameTracker
+import com.example.data.isFirebaseValuesValid
 import com.example.engine.KitchenSimulation
 import com.example.model.ChefTrail
 import com.example.model.FloorItem
@@ -15,14 +16,27 @@ import com.example.model.RoomPlayer
 import com.example.model.StationType
 import com.example.network.BandwidthAndLossTracker
 import com.example.network.CandidatePairEvaluator
+import com.example.network.GuestSocketClient
+import com.example.network.HostEndpoint
+import com.example.network.HostSocketServer
+import com.example.network.HybridHostNetworkAdapter
 import com.example.network.IceFailureDiagnostics
 import com.example.network.IceServerConfigParser
+import com.example.network.JoinAckPacket
+import com.example.network.JoinHelloPacket
+import com.example.network.KeyframeRequestPacket
+import com.example.network.LobbyChatPacket
+import com.example.network.LobbyStatePacket
 import com.example.network.LoopbackTestNetworkAdapter
 import com.example.network.NetworkPathKind
 import com.example.network.PlayerActionPacket
 import com.example.network.PlayerInputPacket
+import com.example.network.RelayConfigParser
 import com.example.network.ReliableGameEventPacket
 import com.example.network.RemoteIceCandidateQueue
+import com.example.network.RoomPlayerSnapshot
+import com.example.network.SocketFrameCodec
+import com.example.network.UpnpPortMapper
 import com.example.network.VoiceFramePacket
 import com.example.network.WebRtcPacket
 import org.junit.Assert.assertEquals
@@ -31,6 +45,10 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.ByteBuffer
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class MultiplayerSyncTest {
 
@@ -426,5 +444,256 @@ class MultiplayerSyncTest {
         val afterDisconnectX = hostGuestChef.x
         repeat(10) { hostSim.update(0.033f, 0f, 0f, false) }
         assertEquals("Disconnected guest stops moving on host", afterDisconnectX, hostGuestChef.x, 0.001f)
+    }
+
+    @Test
+    fun `host socket server and guest socket client handshake relay lobby gameplay voice and disconnect over loopback`() {
+        val connectedLatch = CountDownLatch(1)
+        val lobbyRecvLatch = CountDownLatch(1)
+        val voiceRecvLatch = CountDownLatch(1)
+        val keyframeReqLatch = CountDownLatch(1)
+        val disconnectedLatch = CountDownLatch(1)
+
+        val hostReceivedPackets = CopyOnWriteArrayList<Triple<String, String, Boolean>>()
+        val guestReceivedPackets = CopyOnWriteArrayList<Pair<String, Boolean>>()
+        val guestReceivedVoice = CopyOnWriteArrayList<String>()
+
+        val server = HostSocketServer(
+            roomCode = "HYBR99",
+            hostUid = "host_1",
+            maxPlayers = 2,
+            onHandshakeHello = { hello, colorSlot ->
+                JoinAckPacket(accepted = true, assignedColorIndex = colorSlot)
+            },
+            onClientConnected = { _, _ -> },
+            onClientDisconnected = { disconnectedLatch.countDown() },
+            onPacketReceived = { senderUid, json, reliable ->
+                hostReceivedPackets.add(Triple(senderUid, json, reliable))
+                if (json.contains(KeyframeRequestPacket.TYPE)) {
+                    keyframeReqLatch.countDown()
+                }
+            },
+            onVoicePacketReceived = { _, _ -> }
+        )
+
+        val (tcpPort, udpPort) = server.start(0, 0)
+        assertTrue(tcpPort > 0)
+        assertTrue(udpPort > 0)
+
+        var connectedAck: JoinAckPacket? = null
+        val guestHello = JoinHelloPacket(
+            userId = "guest_2",
+            displayName = "GuestChef",
+            chefSkinId = "onion_cap",
+            equippedOutfitId = "royal_navy",
+            roomCode = "HYBR99"
+        )
+        val client = GuestSocketClient(
+            roomCode = "HYBR99",
+            helloPacket = guestHello,
+            onConnected = { ack, _, _, _ ->
+                connectedAck = ack
+                connectedLatch.countDown()
+            },
+            onDisconnected = {},
+            onPacketReceived = { _, json, reliable ->
+                guestReceivedPackets.add(json to reliable)
+                if (json.contains(LobbyStatePacket.TYPE)) {
+                    lobbyRecvLatch.countDown()
+                }
+            },
+            onVoicePacketReceived = { _, json ->
+                guestReceivedVoice.add(json)
+                voiceRecvLatch.countDown()
+            }
+        )
+
+        client.connect(listOf("127.0.0.1" to tcpPort))
+        assertTrue("Guest must complete JoinHello/JoinAck", connectedLatch.await(4, TimeUnit.SECONDS))
+        assertTrue(connectedAck?.accepted == true)
+        assertEquals(1, server.connectedClientCount())
+
+        // Wrong room code must be rejected cleanly
+        val wrongCodeDisconnected = CountDownLatch(1)
+        var wrongCodeReason = ""
+        val wrongGuest = GuestSocketClient(
+            roomCode = "WRONG1",
+            helloPacket = guestHello.copy(userId = "guest_wrong", roomCode = "WRONG1"),
+            onConnected = { _, _, _, _ -> },
+            onDisconnected = { reason ->
+                wrongCodeReason = reason
+                wrongCodeDisconnected.countDown()
+            },
+            onPacketReceived = { _, _, _ -> },
+            onVoicePacketReceived = { _, _ -> }
+        )
+        wrongGuest.connect(listOf("127.0.0.1" to tcpPort))
+        assertTrue(wrongCodeDisconnected.await(3, TimeUnit.SECONDS))
+        assertTrue(wrongCodeReason.contains("Room code", ignoreCase = true) || wrongCodeReason.contains("rejected", ignoreCase = true))
+
+        // Full room (maxPlayers = 2 -> host + 1 guest) must reject third player
+        val fullRoomDisconnected = CountDownLatch(1)
+        var fullRoomReason = ""
+        val extraGuest = GuestSocketClient(
+            roomCode = "HYBR99",
+            helloPacket = guestHello.copy(userId = "guest_3", roomCode = "HYBR99"),
+            onConnected = { _, _, _, _ -> },
+            onDisconnected = { reason ->
+                fullRoomReason = reason
+                fullRoomDisconnected.countDown()
+            },
+            onPacketReceived = { _, _, _ -> },
+            onVoicePacketReceived = { _, _ -> }
+        )
+        extraGuest.connect(listOf("127.0.0.1" to tcpPort))
+        assertTrue(fullRoomDisconnected.await(3, TimeUnit.SECONDS))
+        assertTrue(fullRoomReason.contains("full", ignoreCase = true))
+
+        // Host broadcasts reliable LobbyStatePacket + isolated voice packet
+        val lobbyPkt = LobbyStatePacket(
+            roomCode = "HYBR99",
+            roomName = "Host Phone Kitchen",
+            hostId = "host_1",
+            hostName = "HostChef",
+            worldIndex = 0,
+            levelIndex = 0,
+            status = "waiting",
+            maxPlayers = 2,
+            players = listOf(
+                RoomPlayerSnapshot("host_1", "HostChef", "classic_toque", "classic_apron", 0, true),
+                RoomPlayerSnapshot("guest_2", "GuestChef", "onion_cap", "royal_navy", 1, false)
+            )
+        ).toJson()
+        server.broadcastReliable(lobbyPkt)
+        assertTrue(lobbyRecvLatch.await(3, TimeUnit.SECONDS))
+        assertTrue(guestReceivedPackets.any { it.first.contains("Host Phone Kitchen") && it.second })
+
+        val voiceJson = VoiceFramePacket("host_1", "HostChef", 1L, 1L, true, 0.5f, "AA==").toJson()
+        server.broadcastVoice(voiceJson)
+        assertTrue(voiceRecvLatch.await(3, TimeUnit.SECONDS))
+        assertEquals(1, guestReceivedVoice.size)
+        assertFalse("Voice packet must not pollute gameplay callback", guestReceivedPackets.any { it.first.contains("\"t\":\"${VoiceFramePacket.TYPE}\"") })
+
+        // Guest sends KeyframeRequestPacket reliably to host
+        client.sendReliable(KeyframeRequestPacket(userId = "guest_2", lastTick = 0L).toJson())
+        assertTrue(keyframeReqLatch.await(3, TimeUnit.SECONDS))
+        assertTrue(hostReceivedPackets.any { it.first == "guest_2" && it.third })
+
+        // UDP encode/decode round-trip sanity
+        val encodedUdp = SocketFrameCodec.encodeUdpDatagram(SocketFrameCodec.CH_UNRELIABLE, "guest_2", "{\"t\":\"in\"}")!!
+        val decodedUdp = SocketFrameCodec.decodeUdpDatagram(encodedUdp, encodedUdp.size)!!
+        assertEquals(SocketFrameCodec.CH_UNRELIABLE, decodedUdp.channel)
+        assertEquals("guest_2", decodedUdp.senderUid)
+        assertEquals("{\"t\":\"in\"}", decodedUdp.payloadJson)
+
+        client.disconnect(notify = false)
+        assertTrue(disconnectedLatch.await(3, TimeUnit.SECONDS))
+        server.stop()
+    }
+
+    @Test
+    fun `upnp and stun xml binary parsers parse router descriptors and mapped ipv4 accurately`() {
+        val ssdp = """
+            HTTP/1.1 200 OK
+            CACHE-CONTROL: max-age=1800
+            LOCATION: http://192.168.1.1:5000/rootDesc.xml
+            ST: urn:schemas-upnp-org:service:WANIPConnection:1
+        """.trimIndent()
+        assertEquals("http://192.168.1.1:5000/rootDesc.xml", UpnpPortMapper.parseSsdpLocation(ssdp))
+
+        val igdXml = """
+            <root><device><serviceList>
+              <service>
+                <serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>
+                <controlURL>/ctl/IPConn</controlURL>
+              </service>
+            </serviceList></device></root>
+        """.trimIndent()
+        val ctl = UpnpPortMapper.parseUpnpControlService("http://192.168.1.1:5000/rootDesc.xml", igdXml)
+        assertNotNull(ctl)
+        assertEquals("urn:schemas-upnp-org:service:WANIPConnection:1", ctl!!.serviceType)
+        assertEquals("http://192.168.1.1:5000/ctl/IPConn", ctl.controlUrl)
+
+        val extIpXml = "<u:GetExternalIPAddressResponse><NewExternalIPAddress>203.0.113.45</NewExternalIPAddress></u:GetExternalIPAddressResponse>"
+        assertEquals("203.0.113.45", UpnpPortMapper.parseExternalIpXml(extIpXml))
+
+        // Build valid STUN Binding Success Response with XOR-MAPPED-ADDRESS for 203.0.113.45
+        val txId = ByteArray(12) { (it + 1).toByte() }
+        val cookie = byteArrayOf(0x21, 0x12, 0xA4.toByte(), 0x42)
+        val rawIp = intArrayOf(203, 0, 113, 45)
+        val resp = ByteBuffer.allocate(32).apply {
+            putShort(0x0101)       // Binding Success
+            putShort(12)           // Attrs len
+            putInt(0x2112A442)     // Magic cookie
+            put(txId)
+            putShort(0x0020)       // XOR-MAPPED-ADDRESS
+            putShort(8)            // Attr len
+            put(0)                 // Reserved
+            put(0x01)              // IPv4
+            putShort(0x1234)       // XOR port
+            for (i in 0 until 4) {
+                put((rawIp[i] xor (cookie[i].toInt() and 0xFF)).toByte())
+            }
+        }.array()
+        assertEquals("203.0.113.45", UpnpPortMapper.parseStunMappedAddress(resp, resp.size, txId))
+
+        val wrongTx = ByteArray(12) { 99.toByte() }
+        assertNull(UpnpPortMapper.parseStunMappedAddress(resp, resp.size, wrongTx))
+    }
+
+    @Test
+    fun `direct address uri relay config and firebase credential guards parse cleanly`() {
+        assertEquals("192.168.1.42" to 41234, HybridHostNetworkAdapter.parseDirectAddress("192.168.1.42:41234"))
+        assertEquals("192.168.1.42" to 41234, HybridHostNetworkAdapter.parseDirectAddress("192.168.1.42 41234"))
+        assertEquals(
+            "203.0.113.9" to 55000,
+            HybridHostNetworkAdapter.parseDirectAddress("kitchenchaos://join?ip=203.0.113.9&port=55000&code=CHEF42")
+        )
+        assertNull(HybridHostNetworkAdapter.parseDirectAddress("CHEF42"))
+        assertNull(HybridHostNetworkAdapter.parseDirectAddress("192.168.1.42:99999"))
+
+        val ep = HostEndpoint(
+            roomCode = "CHEF42",
+            roomName = "Chef's Kitchen",
+            hostUid = "host_1",
+            hostName = "HostChef",
+            localIps = listOf("192.168.1.42"),
+            publicIp = "203.0.113.9",
+            tcpPort = 41234,
+            upnpMapped = true
+        )
+        assertEquals(
+            "kitchenchaos://join?ip=203.0.113.9&port=41234&code=CHEF42",
+            HybridHostNetworkAdapter.buildShareUri(ep)
+        )
+
+        assertEquals("", RelayConfigParser.resolveRelayUrl("your_relay_url_here"))
+        assertEquals("wss://relay.example.com", RelayConfigParser.resolveRelayUrl("https://relay.example.com"))
+        assertEquals("ws://10.0.2.2:8080", RelayConfigParser.resolveRelayUrl("ws://10.0.2.2:8080"))
+
+        assertFalse(isFirebaseValuesValid("placeholder-web-client-id", "1:123456789012:android:0000000000000000000000", "AIzaSyDummyKey123"))
+        assertTrue(isFirebaseValuesValid("9988776655-realclient.apps.googleusercontent.com", "1:9988776655:android:abcdef1234567890", "AIzaSyRealFirebaseKeyValue"))
+    }
+
+    @Test
+    fun `guest simulation preserves networked chefs on repeated roster sync after snapshots arrive`() {
+        val level = LevelCatalog.levels.first()
+        val sfxMuted = SoundEffectsEngine().apply { muted = true }
+        val roster = testRoster()
+        val hostSim = KitchenSimulation(level, isSoloMode = false, isHostAuthoritative = true, localChefId = "host_1", sfx = sfxMuted).apply {
+            syncRosterFromRoomPlayers(roster, ChefTrail.FLOUR_DUST)
+        }
+        val guestSim = KitchenSimulation(level, isSoloMode = false, isHostAuthoritative = false, localChefId = "guest_2", sfx = sfxMuted).apply {
+            syncRosterFromRoomPlayers(roster, ChefTrail.FLOUR_DUST)
+        }
+
+        val hostChef = hostSim.chefs.first { it.id == "host_1" }
+        hostChef.x += 1.5f
+        guestSim.applyWorldSnapshot(hostSim.exportWorldSnapshot(tick = 10L))
+        val syncedX = guestSim.chefs.first { it.id == "host_1" }.x
+
+        // Re-syncing roster from lobby metadata after snapshots have started must NOT reset host chef position
+        guestSim.syncRosterFromRoomPlayers(roster, ChefTrail.FLOUR_DUST)
+        assertEquals(syncedX, guestSim.chefs.first { it.id == "host_1" }.x, 0.001f)
     }
 }

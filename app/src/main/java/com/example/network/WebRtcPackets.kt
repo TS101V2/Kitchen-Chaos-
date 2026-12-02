@@ -535,3 +535,462 @@ data class PingPongPacket(
         }
     }
 }
+
+@Keep
+data class HostEndpoint(
+    val roomCode: String,
+    val roomName: String,
+    val hostUid: String,
+    val hostName: String,
+    val worldIndex: Int = 0,
+    val levelIndex: Int = 0,
+    val maxPlayers: Int = 4,
+    val playerCount: Int = 1,
+    val status: String = "waiting",
+    val localIps: List<String> = emptyList(),
+    val tcpPort: Int = 0,
+    val udpPort: Int = 0,
+    val publicIp: String = "",
+    val upnpMapped: Boolean = false,
+    val relayUrl: String = "",
+    val relayConfigured: Boolean = false,
+    val protocolVersion: Int = 2
+) {
+    fun primaryLanIp(): String = localIps.firstOrNull().orEmpty()
+
+    fun shareAddress(): String {
+        return when {
+            publicIp.isNotBlank() && upnpMapped && tcpPort > 0 -> "$publicIp:$tcpPort"
+            localIps.isNotEmpty() && tcpPort > 0 -> "${localIps.first()}:$tcpPort"
+            else -> roomCode
+        }
+    }
+
+    fun directTargets(): List<Pair<String, Int>> {
+        if (tcpPort <= 0) return emptyList()
+        val list = linkedSetOf<Pair<String, Int>>()
+        for (ip in localIps) {
+            if (ip.isNotBlank()) list.add(ip to tcpPort)
+        }
+        if (publicIp.isNotBlank()) {
+            list.add(publicIp to tcpPort)
+        }
+        return list.toList()
+    }
+
+    fun toJsonObject(): JSONObject {
+        val o = JSONObject()
+        o.put("rc", roomCode)
+        o.put("rn", roomName)
+        o.put("hid", hostUid)
+        o.put("hn", hostName)
+        o.put("wi", worldIndex)
+        o.put("li", levelIndex)
+        o.put("mp", maxPlayers)
+        o.put("pc", playerCount)
+        o.put("st", status)
+        o.put("ips", JSONArray(localIps))
+        o.put("tp", tcpPort)
+        o.put("up", udpPort)
+        o.put("pip", publicIp)
+        o.put("upnp", upnpMapped)
+        o.put("rel", relayUrl)
+        o.put("relOn", relayConfigured)
+        o.put("pv", protocolVersion)
+        return o
+    }
+
+    fun toJson(): String = toJsonObject().toString()
+
+    companion object {
+        fun fromJson(json: JSONObject): HostEndpoint? {
+            return try {
+                val rc = json.optString("rc", "")
+                val hid = json.optString("hid", "")
+                if (rc.isBlank() || hid.isBlank()) return null
+                val ipsArr = json.optJSONArray("ips") ?: JSONArray()
+                val ips = buildList {
+                    for (i in 0 until ipsArr.length()) {
+                        val ip = ipsArr.optString(i, "")
+                        if (ip.isNotBlank()) add(ip)
+                    }
+                }
+                HostEndpoint(
+                    roomCode = rc,
+                    roomName = json.optString("rn", "Kitchen"),
+                    hostUid = hid,
+                    hostName = json.optString("hn", "Host"),
+                    worldIndex = json.optInt("wi", 0),
+                    levelIndex = json.optInt("li", 0),
+                    maxPlayers = json.optInt("mp", 4).coerceIn(2, 4),
+                    playerCount = json.optInt("pc", 1).coerceIn(1, 4),
+                    status = json.optString("st", "waiting"),
+                    localIps = ips,
+                    tcpPort = json.optInt("tp", 0),
+                    udpPort = json.optInt("up", 0),
+                    publicIp = json.optString("pip", ""),
+                    upnpMapped = json.optBoolean("upnp", false),
+                    relayUrl = json.optString("rel", ""),
+                    relayConfigured = json.optBoolean("relOn", false),
+                    protocolVersion = json.optInt("pv", 2)
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+}
+
+@Keep
+data class JoinHelloPacket(
+    val userId: String,
+    val displayName: String,
+    val chefSkinId: String = "classic_toque",
+    val equippedOutfitId: String = "classic_apron",
+    val trailId: String = "trail_flour",
+    val roomCode: String = "",
+    val udpPort: Int = 0
+) : WebRtcPacket {
+    override val type: String = TYPE
+
+    fun toJson(): String {
+        val o = JSONObject()
+        o.put("t", TYPE)
+        o.put("uid", userId)
+        o.put("nm", displayName.take(40))
+        o.put("sk", chefSkinId.take(30))
+        o.put("of", equippedOutfitId.take(30))
+        o.put("tr", trailId.take(30))
+        o.put("rc", roomCode.take(12))
+        o.put("up", udpPort)
+        return o.toString()
+    }
+
+    companion object {
+        const val TYPE = "hello"
+
+        fun fromJson(json: JSONObject): JoinHelloPacket? {
+            return try {
+                val uid = json.getString("uid")
+                if (uid.isBlank()) return null
+                JoinHelloPacket(
+                    userId = uid,
+                    displayName = json.optString("nm", "Chef"),
+                    chefSkinId = json.optString("sk", "classic_toque"),
+                    equippedOutfitId = json.optString("of", "classic_apron"),
+                    trailId = json.optString("tr", "trail_flour"),
+                    roomCode = json.optString("rc", ""),
+                    udpPort = json.optInt("up", 0)
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+}
+
+@Keep
+data class JoinAckPacket(
+    val accepted: Boolean,
+    val reason: String = "",
+    val assignedColorIndex: Int = 0,
+    val endpoint: HostEndpoint? = null
+) : WebRtcPacket {
+    override val type: String = TYPE
+
+    fun toJson(): String {
+        val o = JSONObject()
+        o.put("t", TYPE)
+        o.put("ok", accepted)
+        if (reason.isNotBlank()) o.put("rs", reason)
+        o.put("ci", assignedColorIndex)
+        endpoint?.let { o.put("ep", it.toJsonObject()) }
+        return o.toString()
+    }
+
+    companion object {
+        const val TYPE = "ack"
+
+        fun fromJson(json: JSONObject): JoinAckPacket? {
+            return try {
+                JoinAckPacket(
+                    accepted = json.optBoolean("ok", false),
+                    reason = json.optString("rs", ""),
+                    assignedColorIndex = json.optInt("ci", 0),
+                    endpoint = json.optJSONObject("ep")?.let { HostEndpoint.fromJson(it) }
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+}
+
+@Keep
+data class RoomPlayerSnapshot(
+    val userId: String,
+    val displayName: String,
+    val chefSkinId: String = "classic_toque",
+    val equippedOutfitId: String = "classic_apron",
+    val colorIndex: Int = 0,
+    val ready: Boolean = false
+) {
+    fun toRoomPlayer(memberUids: List<String> = emptyList()): com.example.model.RoomPlayer =
+        com.example.model.RoomPlayer(
+            id = userId,
+            userId = userId,
+            displayName = displayName,
+            chefSkinId = chefSkinId,
+            equippedOutfitId = equippedOutfitId,
+            colorIndex = colorIndex.toLong(),
+            ready = ready,
+            memberUids = memberUids
+        )
+}
+
+@Keep
+data class LobbyStatePacket(
+    val roomCode: String,
+    val roomName: String,
+    val hostId: String,
+    val hostName: String,
+    val worldIndex: Int,
+    val levelIndex: Int,
+    val status: String,
+    val maxPlayers: Int,
+    val players: List<RoomPlayerSnapshot>,
+    val endpoint: HostEndpoint? = null
+) : WebRtcPacket {
+    override val type: String = TYPE
+
+    fun toMultiplayerRoom(): com.example.model.MultiplayerRoom =
+        com.example.model.MultiplayerRoom(
+            id = roomCode,
+            roomCode = roomCode,
+            hostId = hostId,
+            hostName = hostName,
+            roomName = roomName,
+            worldIndex = worldIndex.toLong(),
+            levelIndex = levelIndex.toLong(),
+            status = status,
+            publicRoom = false,
+            maxPlayers = maxPlayers.toLong(),
+            memberUids = players.map { it.userId },
+            playerCount = players.size.coerceAtLeast(1).toLong()
+        )
+
+    fun toJson(): String {
+        val o = JSONObject()
+        o.put("t", TYPE)
+        o.put("rc", roomCode)
+        o.put("rn", roomName)
+        o.put("hid", hostId)
+        o.put("hn", hostName)
+        o.put("wi", worldIndex)
+        o.put("li", levelIndex)
+        o.put("st", status)
+        o.put("mp", maxPlayers)
+        val arr = JSONArray()
+        for (p in players) {
+            arr.put(
+                JSONObject().apply {
+                    put("uid", p.userId)
+                    put("nm", p.displayName)
+                    put("sk", p.chefSkinId)
+                    put("of", p.equippedOutfitId)
+                    put("ci", p.colorIndex)
+                    put("rd", p.ready)
+                }
+            )
+        }
+        o.put("pl", arr)
+        endpoint?.let { o.put("ep", it.toJsonObject()) }
+        return o.toString()
+    }
+
+    companion object {
+        const val TYPE = "lobby"
+
+        fun fromJson(json: JSONObject): LobbyStatePacket? {
+            return try {
+                val rc = json.getString("rc")
+                val hid = json.getString("hid")
+                val arr = json.optJSONArray("pl") ?: JSONArray()
+                val players = buildList {
+                    for (i in 0 until arr.length()) {
+                        val po = arr.getJSONObject(i)
+                        val uid = po.optString("uid", "")
+                        if (uid.isNotBlank()) {
+                            add(
+                                RoomPlayerSnapshot(
+                                    userId = uid,
+                                    displayName = po.optString("nm", "Chef"),
+                                    chefSkinId = po.optString("sk", "classic_toque"),
+                                    equippedOutfitId = po.optString("of", "classic_apron"),
+                                    colorIndex = po.optInt("ci", i),
+                                    ready = po.optBoolean("rd", false)
+                                )
+                            )
+                        }
+                    }
+                }
+                LobbyStatePacket(
+                    roomCode = rc,
+                    roomName = json.optString("rn", "Kitchen"),
+                    hostId = hid,
+                    hostName = json.optString("hn", "Host"),
+                    worldIndex = json.optInt("wi", 0),
+                    levelIndex = json.optInt("li", 0),
+                    status = json.optString("st", "waiting"),
+                    maxPlayers = json.optInt("mp", 4),
+                    players = players,
+                    endpoint = json.optJSONObject("ep")?.let { HostEndpoint.fromJson(it) }
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+}
+
+@Keep
+data class LobbyChatPacket(
+    val id: String,
+    val senderId: String,
+    val senderName: String,
+    val text: String,
+    val callout: Boolean = false,
+    val timestamp: Long = System.currentTimeMillis()
+) : WebRtcPacket {
+    override val type: String = TYPE
+
+    fun toChatMessage(memberUids: List<String> = emptyList()): com.example.model.ChatMessage =
+        com.example.model.ChatMessage(
+            id = id,
+            senderId = senderId,
+            senderName = senderName,
+            text = text,
+            callout = callout,
+            memberUids = memberUids
+        )
+
+    fun toJson(): String {
+        val o = JSONObject()
+        o.put("t", TYPE)
+        o.put("id", id)
+        o.put("uid", senderId)
+        o.put("nm", senderName.take(40))
+        o.put("tx", text.take(240))
+        o.put("co", callout)
+        o.put("ts", timestamp)
+        return o.toString()
+    }
+
+    companion object {
+        const val TYPE = "chat"
+
+        fun fromJson(json: JSONObject): LobbyChatPacket? {
+            return try {
+                val sid = json.getString("uid")
+                val tx = json.getString("tx")
+                if (sid.isBlank() || tx.isBlank()) return null
+                LobbyChatPacket(
+                    id = json.optString("id", "${sid}_${json.optLong("ts", System.currentTimeMillis())}"),
+                    senderId = sid,
+                    senderName = json.optString("nm", "Chef"),
+                    text = tx,
+                    callout = json.optBoolean("co", false),
+                    timestamp = json.optLong("ts", System.currentTimeMillis())
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+}
+
+@Keep
+data class LobbyCommandPacket(
+    val userId: String,
+    val cmd: String, // "ready", "select_level", "chat", "start", "return_lobby", "leave"
+    val ready: Boolean = false,
+    val worldIndex: Int = 0,
+    val levelIndex: Int = 0,
+    val text: String = "",
+    val callout: Boolean = false
+) : WebRtcPacket {
+    override val type: String = TYPE
+
+    fun toJson(): String {
+        val o = JSONObject()
+        o.put("t", TYPE)
+        o.put("uid", userId)
+        o.put("cmd", cmd)
+        o.put("rd", ready)
+        o.put("wi", worldIndex)
+        o.put("li", levelIndex)
+        if (text.isNotEmpty()) o.put("tx", text.take(240))
+        o.put("co", callout)
+        return o.toString()
+    }
+
+    companion object {
+        const val TYPE = "lcmd"
+        const val CMD_READY = "ready"
+        const val CMD_SELECT_LEVEL = "select_level"
+        const val CMD_CHAT = "chat"
+        const val CMD_LEAVE = "leave"
+
+        fun fromJson(json: JSONObject): LobbyCommandPacket? {
+            return try {
+                val uid = json.getString("uid")
+                val cmd = json.getString("cmd")
+                if (uid.isBlank() || cmd.isBlank()) return null
+                LobbyCommandPacket(
+                    userId = uid,
+                    cmd = cmd,
+                    ready = json.optBoolean("rd", false),
+                    worldIndex = json.optInt("wi", 0),
+                    levelIndex = json.optInt("li", 0),
+                    text = json.optString("tx", ""),
+                    callout = json.optBoolean("co", false)
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+}
+
+@Keep
+data class KeyframeRequestPacket(
+    val userId: String,
+    val lastTick: Long = 0L
+) : WebRtcPacket {
+    override val type: String = TYPE
+
+    fun toJson(): String {
+        val o = JSONObject()
+        o.put("t", TYPE)
+        o.put("uid", userId)
+        o.put("tk", lastTick)
+        return o.toString()
+    }
+
+    companion object {
+        const val TYPE = "kreq"
+
+        fun fromJson(json: JSONObject): KeyframeRequestPacket? {
+            return try {
+                val uid = json.getString("uid")
+                if (uid.isBlank()) return null
+                KeyframeRequestPacket(
+                    userId = uid,
+                    lastTick = json.optLong("tk", 0L)
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+}

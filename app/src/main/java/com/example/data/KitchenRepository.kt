@@ -51,6 +51,9 @@ class KitchenRepository(
         offlineStore = if (isFirebaseConfigured(context)) null else LocalOfflineStore(context)
     )
 
+    fun isCloudAuthenticated(): Boolean =
+        db != null && offlineStore == null && !auth?.currentUser?.uid.isNullOrBlank()
+
     private fun requireDb(): FirebaseFirestore {
         return db ?: throw IllegalStateException("Firebase Firestore is not configured in this build.")
     }

@@ -76,6 +76,7 @@ import com.example.model.ChefOutfit
 import com.example.model.ChefSkin
 import com.example.model.LevelCatalog
 import com.example.model.WorldTheme
+import com.example.network.HybridHostNetworkAdapter
 import com.example.ui.theme.BasilGreen
 import com.example.ui.theme.CocoaMuted
 import com.example.ui.theme.CocoaOutline
@@ -102,6 +103,7 @@ fun LobbyScreen(viewModel: KitchenViewModel) {
     val messages by viewModel.chatMessages.collectAsStateWithLifecycle()
     val speakerStates by viewModel.voiceChat.speakerStates.collectAsStateWithLifecycle()
     val netDiagnostics by viewModel.networkDiagnostics.collectAsStateWithLifecycle()
+    val hostedEndpoint by viewModel.hostedEndpoint.collectAsStateWithLifecycle()
 
     val micEnabled by viewModel.voiceChat.micEnabled.collectAsStateWithLifecycle()
     val speakerMuted by viewModel.voiceChat.speakerMuted.collectAsStateWithLifecycle()
@@ -110,6 +112,7 @@ fun LobbyScreen(viewModel: KitchenViewModel) {
     var chatInput by remember { mutableStateOf("") }
     var micPermissionError by remember { mutableStateOf(false) }
     var copiedNotice by remember { mutableStateOf(false) }
+    var copiedIpNotice by remember { mutableStateOf(false) }
     var diagnosticsOpen by remember { mutableStateOf(false) }
 
     BackHandler {
@@ -216,6 +219,47 @@ fun LobbyScreen(viewModel: KitchenViewModel) {
                                 )
                             }
                         }
+                        val ep = hostedEndpoint
+                        if (ep != null && ep.tcpPort > 0 && ep.shareAddress().isNotBlank()) {
+                            val shareAddr = ep.shareAddress()
+                            val addrLabel = if (ep.upnpMapped) "WAN $shareAddr" else "IP $shareAddr"
+                            Surface(
+                                color = Color(0xFFEAF7EB),
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.2.dp, BasilGreen),
+                                modifier = Modifier
+                                    .clickable {
+                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        clipboard?.setPrimaryClip(
+                                            ClipData.newPlainText(
+                                                "Kitchen Invite",
+                                                HybridHostNetworkAdapter.buildShareUri(ep)
+                                            )
+                                        )
+                                        copiedIpNotice = true
+                                    }
+                                    .testTag("lobby_copy_ip_button")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        text = if (copiedIpNotice) "COPIED LINK" else addrLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = BasilGreen
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Filled.ContentCopy,
+                                        contentDescription = "Copy host address",
+                                        tint = BasilGreen,
+                                        modifier = Modifier.size(11.dp)
+                                    )
+                                }
+                            }
+                        }
                         Text(
                             text = "${players.size}/${currentRoom?.maxPlayers ?: 4} Chefs",
                             style = MaterialTheme.typography.labelSmall,
@@ -247,7 +291,13 @@ fun LobbyScreen(viewModel: KitchenViewModel) {
                                 )
                                 Text(
                                     text = when {
-                                        netDiagnostics.isRelayed -> "TURN ${netDiagnostics.rttMs}ms"
+                                        netDiagnostics.isRelayed -> "Relay ${netDiagnostics.rttMs}ms"
+                                        netDiagnostics.isActiveLink && netDiagnostics.connectionPathType.contains("LAN", ignoreCase = true) ->
+                                            "LAN ${netDiagnostics.rttMs}ms"
+                                        netDiagnostics.isActiveLink && netDiagnostics.connectionPathType.contains("Host", ignoreCase = true) ->
+                                            "Host ${netDiagnostics.rttMs}ms"
+                                        netDiagnostics.isActiveLink && netDiagnostics.connectionPathType.contains("Direct", ignoreCase = true) ->
+                                            "Direct ${netDiagnostics.rttMs}ms"
                                         netDiagnostics.isActiveLink -> "P2P ${netDiagnostics.rttMs}ms"
                                         else -> "NET: ${netDiagnostics.iceState}"
                                     },

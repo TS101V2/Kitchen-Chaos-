@@ -819,9 +819,9 @@ fun MultiplayerDiagnosticsDialog(
     }
     val verdictText = when {
         !diagnostics.isActiveLink && !diagnostics.lastError.isNullOrBlank() -> "Connection Failed"
-        diagnostics.isRelayed -> "TURN Relay Connected (${diagnostics.rttMs} ms)"
-        diagnostics.isActiveLink -> "Direct P2P Connected (${diagnostics.rttMs} ms)"
-        else -> "${diagnostics.connectionPathType.ifBlank { "WebRTC" }}: ${diagnostics.iceState}"
+        diagnostics.isRelayed -> "Relay Connected (${diagnostics.rttMs} ms)"
+        diagnostics.isActiveLink -> "Direct Link Connected (${diagnostics.rttMs} ms)"
+        else -> "${diagnostics.connectionPathType.ifBlank { "Host Socket" }}: ${diagnostics.iceState}"
     }
     val maskedUid = if (diagnostics.localUid.length > 10) {
         "${diagnostics.localUid.take(5)}…${diagnostics.localUid.takeLast(4)}"
@@ -890,12 +890,17 @@ fun MultiplayerDiagnosticsDialog(
                             color = com.example.ui.theme.CocoaMuted
                         )
                         Text(
-                            text = "ICE: ${diagnostics.iceState}  •  Gathering: ${diagnostics.iceGatheringState}  •  Uptime: ${diagnostics.connectionDurationSec}s",
+                            text = "Host Socket: ${diagnostics.hostDirectAddress.ifBlank { "-" }}  •  LAN Beacon: ${if (diagnostics.lanBroadcastActive) "ON" else "OFF"}",
                             style = MaterialTheme.typography.labelSmall,
                             color = EspressoInk
                         )
                         Text(
-                            text = "Path: ${diagnostics.connectionPathType} (${diagnostics.localCandidateType} -> ${diagnostics.remoteCandidateType})",
+                            text = "UPnP / NAT: ${diagnostics.upnpStatus.ifBlank { "-" }}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = EspressoInk
+                        )
+                        Text(
+                            text = "Link: ${diagnostics.iceState}  •  Uptime: ${diagnostics.connectionDurationSec}s  •  Path: ${diagnostics.connectionPathType}",
                             style = MaterialTheme.typography.labelSmall,
                             color = EspressoInk
                         )
@@ -954,7 +959,7 @@ fun MultiplayerDiagnosticsDialog(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     OvercookedTactileButton(
-                        text = "Reconnect (ICE Restart)",
+                        text = "Reconnect Host Link",
                         color = FlameTerracotta,
                         height = 48.dp,
                         tag = "diag_retry_p2p_button",

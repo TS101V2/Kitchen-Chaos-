@@ -153,7 +153,7 @@ fun AuthScreen(
                             text = if (firebaseReady) {
                                 stringResource(R.string.sign_in_description)
                             } else {
-                                "Play all 24 3D solo kitchens offline! To enable Google Sign-In & online co-op, add GOOGLE_SERVICES_JSON_BASE64 in GitHub Secrets."
+                                "Play all 24 3D solo kitchens plus Wi-Fi, Direct IP & Relay co-op without an account! Add GOOGLE_SERVICES_JSON_BASE64 for Google Sign-In & Cloud Public rooms."
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = CocoaMuted
@@ -223,7 +223,7 @@ fun AuthScreen(
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (!firebaseReady && onPlayOffline != null) {
                             OvercookedTactileButton(
-                                text = "Play Solo Offline",
+                                text = "Play Local & Co-Op (No Sign-In)",
                                 color = BasilGreen,
                                 height = 50.dp,
                                 tag = "offline_solo_button",
@@ -272,17 +272,17 @@ fun AuthScreen(
                                     onAuthCancelled = { diagnostic ->
                                         isLoading = false
                                         errorMessage = diagnostic
-                                            ?: "Google Sign-In was cancelled. Try again or tap Play Solo Offline."
+                                            ?: "Google Sign-In was cancelled. Try again or tap Play Local & Co-Op (No Sign-In)."
                                     }
                                 )
                             }
                         )
                         if (firebaseReady && onPlayOffline != null) {
                             OvercookedTactileButton(
-                                text = "Play Solo Offline",
+                                text = "Play Local & Co-Op (No Sign-In)",
                                 color = WarmCreamBg,
                                 textColor = EspressoInk,
-                                height = 42.dp,
+                                height = 48.dp,
                                 tag = "offline_solo_button",
                                 modifier = Modifier.fillMaxWidth(),
                                 onClick = onPlayOffline

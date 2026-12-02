@@ -1137,6 +1137,7 @@ class AndroidWebRtcAdapter(
             if (isConnectionEstablished) 1 else 0
         }
         val dur = if (connectionStartTime > 0L) (System.currentTimeMillis() - connectionStartTime) / 1000L else 0L
+        val chStates = buildChannelStatesLabel()
         return ConnectionDiagnostics(
             mode = if (closed.get()) "Offline" else if (isHost) "Host (Authoritative Server)" else "Guest (Connected to Host)",
             role = if (closed.get()) "Offline" else if (isHost) "Host" else "Guest",
@@ -1152,7 +1153,8 @@ class AndroidWebRtcAdapter(
             selectedCandidateType = selectedCandidateType,
             localCandidateType = localCandidateType,
             remoteCandidateType = remoteCandidateType,
-            dataChannelStates = buildChannelStatesLabel(),
+            dataChannelStates = chStates,
+            voiceReady = chStates.contains("voc:OPEN", ignoreCase = true) || isConnectionEstablished,
             rttMs = lastRttMs,
             packetLossPct = lastPacketLossPct,
             sendRateKBps = lastSendRateKBps,

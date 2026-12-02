@@ -30,14 +30,24 @@ import com.example.model.MultiplayerRoom
 import com.example.model.RoomPlayer
 import com.example.model.ShiftRewardSummary
 import com.example.model.UserProfile
-import com.example.network.AndroidWebRtcAdapter
 import com.example.network.ConnectionDiagnostics
+import com.example.network.DiscoveredKitchen
+import com.example.network.HostEndpoint
+import com.example.network.HybridHostNetworkAdapter
+import com.example.network.JoinAckPacket
+import com.example.network.JoinHelloPacket
+import com.example.network.KeyframeRequestPacket
 import com.example.network.KitchenHostService
 import com.example.network.KitchenNetworkAdapter
+import com.example.network.LobbyChatPacket
+import com.example.network.LobbyCommandPacket
+import com.example.network.LobbyStatePacket
 import com.example.network.LoopbackTestNetworkAdapter
 import com.example.network.PlayerActionPacket
 import com.example.network.PlayerInputPacket
+import com.example.network.RelayConfigParser
 import com.example.network.ReliableGameEventPacket
+import com.example.network.RoomPlayerSnapshot
 import com.example.network.VoiceFramePacket
 import com.example.network.WebRtcPacket
 import com.example.network.WorldSnapshotPacket
@@ -46,6 +56,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -58,6 +69,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.random.Random
 
 sealed interface UiState<out T> {
     data object Loading : UiState<Nothing>
@@ -72,6 +84,12 @@ enum class AppScreen {
     MULTIPLAYER_HUB,
     LOBBY,
     GAME
+}
+
+enum class HostMode(val label: String, val subtitle: String) {
+    HYBRID("Hybrid (Wi-Fi + Internet)", "Auto LAN + UPnP + Relay"),
+    LAN_ONLY("Local Wi-Fi / Hotspot", "Instant offline LAN & Direct IP"),
+    CLOUD_PUBLIC("Cloud Public Browser", "Listed globally via Firebase")
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -96,9 +114,24 @@ class KitchenViewModel(
     val bgm = BackgroundMusicEngine()
     val voiceChat = VoiceChatManager()
 
+    val canUseCloudRooms: Boolean
+        get() = repository.isCloudAuthenticated()
+
+    val relayConfigured: Boolean
+        get() = RelayConfigParser.resolveRelayUrl().isNotBlank()
+
     val realNetworkAdapter: KitchenNetworkAdapter = networkAdapter
-        ?: (applicationContext?.let { AndroidWebRtcAdapter(it, repository, viewModelScope) }
+        ?: (applicationContext?.let { HybridHostNetworkAdapter(it, repository, viewModelScope) }
             ?: LoopbackTestNetworkAdapter(currentUserId))
+
+    private val hybridAdapter: HybridHostNetworkAdapter?
+        get() = realNetworkAdapter as? HybridHostNetworkAdapter
+
+    val discoveredKitchens: StateFlow<List<DiscoveredKitchen>> =
+        hybridAdapter?.discoveredKitchens ?: MutableStateFlow(emptyList())
+
+    val hostedEndpoint: StateFlow<HostEndpoint?> =
+        hybridAdapter?.hostedEndpoint ?: MutableStateFlow(null)
 
     private val _rawNetworkDiagnostics = MutableStateFlow(ConnectionDiagnostics())
 
@@ -188,6 +221,17 @@ class KitchenViewModel(
     private var observedActiveRoomCode: String? = null
     private var resultSavedForMatch = false
 
+    private val _hybridRoom = MutableStateFlow<MultiplayerRoom?>(null)
+    private val _hybridPlayers = MutableStateFlow<List<RoomPlayer>>(emptyList())
+    private val _hybridChat = MutableStateFlow<List<ChatMessage>>(emptyList())
+    private val hybridPeerHelloMap = mutableMapOf<String, JoinHelloPacket>()
+    private var currentRoomUsesCloud = false
+    private var currentHostMode = HostMode.HYBRID
+    private var lastDirectTargets: List<Pair<String, Int>> = emptyList()
+    private var lastRelayUrl: String = ""
+    private var lastUseWebRtcFallback: Boolean = false
+    @Volatile private var lastSnapshotAppliedAtMs: Long = 0L
+
     val networkDiagnostics: StateFlow<ConnectionDiagnostics> = combine(
         _rawNetworkDiagnostics,
         voiceChat.voiceDiagnostics,
@@ -215,7 +259,7 @@ class KitchenViewModel(
             _activeRoomCode.collect { code ->
                 heartbeatJob?.cancel()
                 heartbeatJob = null
-                if (code != null) {
+                if (code != null && currentRoomUsesCloud && canUseCloudRooms) {
                     heartbeatJob = viewModelScope.launch {
                         repository.sendHeartbeat(code)
                         while (isActive) {
@@ -283,38 +327,83 @@ class KitchenViewModel(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), UiState.Loading)
 
-    val activeRoom: StateFlow<MultiplayerRoom?> = _activeRoomCode
+    private val firestoreRoomFlow: Flow<MultiplayerRoom?> = _activeRoomCode
         .flatMapLatest { code ->
-            if (code == null) flowOf(null)
+            if (code == null || !canUseCloudRooms) flowOf(null)
             else repository.observeRoom(code).catch { e ->
                 if (e is CancellationException && e.cause == null) throw e
                 emit(null)
             }
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), null)
 
-    val roomPlayers: StateFlow<List<RoomPlayer>> = _activeRoomCode
+    val activeRoom: StateFlow<MultiplayerRoom?> = combine(
+        _activeRoomCode,
+        _hybridRoom,
+        firestoreRoomFlow
+    ) { code, hybrid, fs ->
+        if (code == null) null
+        else when {
+            hybrid != null && hybrid.roomCode == code -> {
+                if (currentRoomUsesCloud && fs != null && fs.roomCode == code) {
+                    val mergedStatus = if (fs.status == "playing" && hybrid.status == "waiting") "playing" else hybrid.status
+                    val mergedMembers = (hybrid.memberUids + fs.memberUids).distinct()
+                    hybrid.copy(
+                        status = mergedStatus,
+                        memberUids = mergedMembers,
+                        playerCount = maxOf(hybrid.playerCount, mergedMembers.size.toLong())
+                    )
+                } else hybrid
+            }
+            currentRoomUsesCloud && fs != null && fs.roomCode == code -> fs
+            else -> null
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), null)
+
+    private val firestorePlayersFlow: Flow<List<RoomPlayer>> = _activeRoomCode
         .flatMapLatest { code ->
-            if (code == null) flowOf(emptyList())
+            if (code == null || !canUseCloudRooms) flowOf(emptyList())
             else repository.observeRoomPlayers(code, currentUserId).catch { e ->
                 if (e is CancellationException && e.cause == null) throw e
                 emit(emptyList())
             }
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
 
-    val chatMessages: StateFlow<List<ChatMessage>> = _activeRoomCode
+    val roomPlayers: StateFlow<List<RoomPlayer>> = combine(
+        _activeRoomCode,
+        _hybridPlayers,
+        firestorePlayersFlow
+    ) { code, hybrid, fs ->
+        if (code == null) emptyList()
+        else if (!currentRoomUsesCloud || fs.isEmpty()) hybrid.sortedBy { it.colorIndex }
+        else {
+            val byId = LinkedHashMap<String, RoomPlayer>()
+            for (p in fs) byId[p.userId] = p
+            for (p in hybrid) byId[p.userId] = p
+            byId.values.sortedBy { it.colorIndex }
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    private val firestoreChatFlow: Flow<List<ChatMessage>> = _activeRoomCode
         .flatMapLatest { code ->
-            if (code == null) flowOf(emptyList())
+            if (code == null || !canUseCloudRooms) flowOf(emptyList())
             else repository.observeChatMessages(code, currentUserId).catch { e ->
                 if (e is CancellationException && e.cause == null) throw e
                 emit(emptyList())
             }
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    val chatMessages: StateFlow<List<ChatMessage>> = combine(
+        _activeRoomCode,
+        _hybridChat,
+        firestoreChatFlow
+    ) { code, hybrid, fs ->
+        if (code == null) emptyList()
+        else if (!currentRoomUsesCloud || fs.isEmpty()) hybrid
+        else (fs + hybrid).distinctBy { it.id }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
 
     init {
-        // React to room membership, P2P session lifetime, and status transitions automatically
+        // React to room membership, P2P/Socket session lifetime, and status transitions automatically
         viewModelScope.launch {
             activeRoom.collect { room ->
                 val expectedCode = _activeRoomCode.value
@@ -328,7 +417,7 @@ class KitchenViewModel(
                 observedActiveRoomCode = room.roomCode
                 ensureRoomP2pConnected(room, forceRestart = false)
 
-                if (room.memberUids != lastSyncedMemberUids && currentUserId in room.memberUids) {
+                if (currentRoomUsesCloud && canUseCloudRooms && room.memberUids != lastSyncedMemberUids && currentUserId in room.memberUids) {
                     lastSyncedMemberUids = room.memberUids
                     repository.syncPlayerMembership(room.roomCode, room.memberUids)
                     if (room.hostId == currentUserId) {
@@ -364,7 +453,28 @@ class KitchenViewModel(
                 val r = activeRoom.value
                 if (r != null && r.hostId == currentUserId && p2pSessionRoomCode == r.roomCode) {
                     applicationContext?.let { ctx ->
-                        KitchenHostService.start(ctx, r.roomCode, players.size.coerceAtLeast(1))
+                        KitchenHostService.start(
+                            ctx,
+                            r.roomCode,
+                            players.size.coerceAtLeast(1),
+                            hostedEndpoint.value?.shareAddress()
+                        )
+                    }
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            hostedEndpoint.collect { ep ->
+                val r = activeRoom.value
+                if (ep != null && r != null && r.hostId == currentUserId && r.roomCode == ep.roomCode) {
+                    applicationContext?.let { ctx ->
+                        KitchenHostService.start(
+                            ctx,
+                            r.roomCode,
+                            roomPlayers.value.size.coerceAtLeast(1),
+                            ep.shareAddress()
+                        )
                     }
                 }
             }
@@ -691,73 +801,449 @@ class KitchenViewModel(
     // ONLINE MULTIPLAYER HOST / CONNECT / LOBBY / CHAT / VOICE
     // ------------------------------------------------------------------------
 
+    fun startLanDiscovery() {
+        hybridAdapter?.startLanDiscovery()
+    }
+
+    fun stopLanDiscovery() {
+        hybridAdapter?.stopLanDiscovery()
+    }
+
+    private fun generateLocalRoomCode(): String {
+        val chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+        return (1..6).map { chars[Random.nextInt(chars.length)] }.joinToString("")
+    }
+
+    private fun currentLobbyStatePacket(room: MultiplayerRoom, players: List<RoomPlayer>): LobbyStatePacket {
+        return LobbyStatePacket(
+            roomCode = room.roomCode,
+            roomName = room.roomName,
+            hostId = room.hostId,
+            hostName = room.hostName,
+            worldIndex = room.worldIndex.toInt(),
+            levelIndex = room.levelIndex.toInt(),
+            status = room.status,
+            maxPlayers = room.maxPlayers.toInt(),
+            players = players.map { p ->
+                RoomPlayerSnapshot(
+                    userId = p.userId,
+                    displayName = p.displayName,
+                    chefSkinId = p.chefSkinId,
+                    equippedOutfitId = p.equippedOutfitId,
+                    colorIndex = p.colorIndex.toInt(),
+                    ready = p.ready
+                )
+            },
+            endpoint = hostedEndpoint.value
+        )
+    }
+
+    private fun broadcastHostLobbyState() {
+        val room = _hybridRoom.value ?: return
+        if (room.hostId != currentUserId) return
+        val players = _hybridPlayers.value
+        hybridAdapter?.updateHostedLobbyMetadata(
+            roomName = room.roomName,
+            worldIndex = room.worldIndex.toInt(),
+            levelIndex = room.levelIndex.toInt(),
+            playerCount = players.size.coerceAtLeast(1),
+            status = room.status
+        )
+        realNetworkAdapter.broadcastReliableToClients(currentLobbyStatePacket(room, players).toJson())
+    }
+
     fun hostNewRoom(
         roomName: String,
         worldIndex: Int,
         levelIndex: Int,
         publicRoom: Boolean,
-        maxPlayers: Int
+        maxPlayers: Int,
+        hostMode: HostMode = if (publicRoom && canUseCloudRooms) HostMode.CLOUD_PUBLIC else HostMode.HYBRID
     ) {
         val prof = currentProfile()
+        val safeRoomName = roomName.trim().take(50).ifBlank { "${prof.displayName}'s Kitchen" }
+        val safeMax = maxPlayers.coerceIn(2, 4)
+        val safeWorld = worldIndex.coerceIn(0, 5)
+        val safeLevel = levelIndex.coerceIn(0, 3)
+
+        if (hostMode == HostMode.CLOUD_PUBLIC && !canUseCloudRooms) {
+            _statusMessage.value = "Sign in with Google for Cloud Public listing, or host in Hybrid / Local Wi-Fi mode."
+            return
+        }
+
         viewModelScope.launch {
             _busy.value = true
-            repository.hostRoom(
-                roomName = roomName,
-                hostName = prof.displayName,
+            hybridPeerHelloMap.clear()
+            _hybridChat.value = emptyList()
+            currentHostMode = hostMode
+
+            val shouldUseCloud = (hostMode == HostMode.CLOUD_PUBLIC || (hostMode == HostMode.HYBRID && publicRoom)) && canUseCloudRooms
+            val code: String
+            if (shouldUseCloud) {
+                val cloudRes = repository.hostRoom(
+                    roomName = safeRoomName,
+                    hostName = prof.displayName,
+                    chefSkinId = prof.chefSkinId,
+                    equippedOutfitId = prof.equippedOutfitId,
+                    worldIndex = safeWorld,
+                    levelIndex = safeLevel,
+                    publicRoom = publicRoom,
+                    maxPlayers = safeMax
+                )
+                if (cloudRes.isFailure) {
+                    if (hostMode == HostMode.CLOUD_PUBLIC) {
+                        _busy.value = false
+                        _statusMessage.value = cloudRes.exceptionOrNull()?.localizedMessage ?: "Failed to create cloud room"
+                        return@launch
+                    }
+                    // Hybrid mode smoothly falls back to instant local/direct/relay hosting
+                    currentRoomUsesCloud = false
+                    code = generateLocalRoomCode()
+                } else {
+                    currentRoomUsesCloud = true
+                    code = cloudRes.getOrThrow()
+                }
+            } else {
+                currentRoomUsesCloud = false
+                code = generateLocalRoomCode()
+            }
+
+            val hostPlayer = RoomPlayer(
+                id = currentUserId,
+                userId = currentUserId,
+                displayName = prof.displayName,
                 chefSkinId = prof.chefSkinId,
                 equippedOutfitId = prof.equippedOutfitId,
-                worldIndex = worldIndex,
-                levelIndex = levelIndex,
-                publicRoom = publicRoom,
-                maxPlayers = maxPlayers
-            ).fold(
-                onSuccess = { code ->
-                    lastSyncedMemberUids = listOf(currentUserId)
-                    _activeRoomCode.value = code
-                    _currentScreen.value = AppScreen.LOBBY
-                    bgm.setTrack(BgmTrack.LOBBY)
+                colorIndex = 0L,
+                ready = true,
+                memberUids = listOf(currentUserId)
+            )
+            val hostRoom = MultiplayerRoom(
+                id = code,
+                roomCode = code,
+                hostId = currentUserId,
+                hostName = prof.displayName,
+                roomName = safeRoomName,
+                worldIndex = safeWorld.toLong(),
+                levelIndex = safeLevel.toLong(),
+                status = "waiting",
+                publicRoom = shouldUseCloud && publicRoom,
+                maxPlayers = safeMax.toLong(),
+                memberUids = listOf(currentUserId),
+                playerCount = 1L
+            )
+
+            _hybridPlayers.value = listOf(hostPlayer)
+            _hybridRoom.value = hostRoom
+            lastSyncedMemberUids = listOf(currentUserId)
+            lastDirectTargets = emptyList()
+            lastRelayUrl = if (hostMode == HostMode.LAN_ONLY) "" else RelayConfigParser.resolveRelayUrl()
+            lastUseWebRtcFallback = currentRoomUsesCloud
+
+            hybridAdapter?.configureHostRoom(
+                roomName = safeRoomName,
+                hostDisplayName = prof.displayName,
+                worldIndex = safeWorld,
+                levelIndex = safeLevel,
+                maxPlayers = safeMax,
+                onHandshakeHello = { hello, colorSlot ->
+                    val curRoom = _hybridRoom.value
+                    val curPlayers = _hybridPlayers.value
+                    when {
+                        curRoom == null -> JoinAckPacket(accepted = false, reason = "Room closed")
+                        curPlayers.none { it.userId == hello.userId } && curPlayers.size >= curRoom.maxPlayers.toInt() ->
+                            JoinAckPacket(accepted = false, reason = "Kitchen is full")
+                        else -> {
+                            hybridPeerHelloMap[hello.userId] = hello
+                            JoinAckPacket(accepted = true, assignedColorIndex = colorSlot)
+                        }
+                    }
                 },
-                onFailure = { err ->
-                    _statusMessage.value = err.localizedMessage ?: "Failed to host room"
+                onPeerHello = { hello, _ ->
+                    upsertHybridPeerFromHello(hello)
                 }
             )
+
+            observedActiveRoomCode = code
+            _activeRoomCode.value = code
+            _currentScreen.value = AppScreen.LOBBY
+            bgm.setTrack(BgmTrack.LOBBY)
             _busy.value = false
         }
     }
 
+    private fun upsertHybridPeerFromHello(hello: JoinHelloPacket, preferredSlot: Int? = null) {
+        val room = _hybridRoom.value ?: return
+        if (room.hostId != currentUserId || hello.userId == currentUserId) return
+        hybridPeerHelloMap[hello.userId] = hello
+        val currentList = _hybridPlayers.value.toMutableList()
+        val existingIdx = currentList.indexOfFirst { it.userId == hello.userId }
+        val usedSlots = currentList.filter { it.userId != hello.userId }.map { it.colorIndex.toInt() }.toSet()
+        val assignedSlot = preferredSlot ?: (1..3).firstOrNull { it !in usedSlots } ?: currentList.size.coerceIn(1, 3)
+
+        val player = if (existingIdx >= 0) {
+            currentList[existingIdx].copy(
+                displayName = hello.displayName.ifBlank { currentList[existingIdx].displayName },
+                chefSkinId = hello.chefSkinId.ifBlank { currentList[existingIdx].chefSkinId },
+                equippedOutfitId = hello.equippedOutfitId.ifBlank { currentList[existingIdx].equippedOutfitId }
+            )
+        } else {
+            RoomPlayer(
+                id = hello.userId,
+                userId = hello.userId,
+                displayName = hello.displayName.ifBlank { "Chef" },
+                chefSkinId = hello.chefSkinId.ifBlank { "classic_toque" },
+                equippedOutfitId = hello.equippedOutfitId.ifBlank { "classic_apron" },
+                colorIndex = assignedSlot.toLong(),
+                ready = false
+            )
+        }
+
+        if (existingIdx >= 0) currentList[existingIdx] = player else currentList.add(player)
+        val sorted = currentList.sortedBy { it.colorIndex }
+        val memberUids = sorted.map { it.userId }.distinct()
+        val finalPlayers = sorted.map { it.copy(memberUids = memberUids) }
+        _hybridPlayers.value = finalPlayers
+        _hybridRoom.value = room.copy(
+            memberUids = memberUids,
+            playerCount = finalPlayers.size.toLong()
+        )
+        broadcastHostLobbyState()
+    }
+
+    fun joinDiscoveredKitchen(discovered: DiscoveredKitchen) {
+        val ep = discovered.endpoint
+        connectGuestHybrid(
+            provisionalCode = ep.roomCode,
+            wireRoomCode = ep.roomCode,
+            hostUid = ep.hostUid,
+            roomName = ep.roomName,
+            hostName = ep.hostName,
+            worldIndex = ep.worldIndex,
+            levelIndex = ep.levelIndex,
+            maxPlayers = ep.maxPlayers,
+            directTargets = ep.directTargets(),
+            relayUrl = ep.relayUrl.ifBlank { RelayConfigParser.resolveRelayUrl() },
+            useCloud = false
+        )
+    }
+
     fun joinRoomByCode(code: String) {
+        joinRoomByCodeOrAddress(code)
+    }
+
+    fun joinRoomByCodeOrAddress(rawInput: String) {
+        val trimmed = rawInput.trim()
+        if (trimmed.isBlank()) {
+            _statusMessage.value = "Enter a Room Code, Host IP:Port, or Invite Link."
+            return
+        }
+
+        val directAddr = HybridHostNetworkAdapter.parseDirectAddress(trimmed)
+        val inviteCode = if (trimmed.startsWith("kitchenchaos://", ignoreCase = true)) {
+            val query = trimmed.substringAfter('?', "")
+            query.split('&').mapNotNull { part ->
+                val kv = part.split('=', limit = 2)
+                if (kv.size == 2 && kv[0].equals("code", ignoreCase = true)) kv[1].uppercase() else null
+            }.firstOrNull().orEmpty()
+        } else ""
+
+        val cleanedCode = if (directAddr == null) {
+            trimmed.uppercase().replace(Regex("[^A-Z0-9]"), "")
+        } else inviteCode
+
+        // 1. Check nearby LAN / Hotspot discovered rooms first (instant zero-internet connect)
+        val lanMatch = discoveredKitchens.value.firstOrNull { d ->
+            (cleanedCode.isNotBlank() && d.endpoint.roomCode.equals(cleanedCode, ignoreCase = true)) ||
+                (directAddr != null && directAddr in d.endpoint.directTargets())
+        }
+        if (lanMatch != null && directAddr == null) {
+            joinDiscoveredKitchen(lanMatch)
+            return
+        }
+
+        // 2. Direct IP:Port or kitchenchaos:// invite link
+        if (directAddr != null) {
+            val targets = buildList {
+                add(directAddr)
+                lanMatch?.endpoint?.directTargets()?.forEach { t -> if (t != directAddr) add(t) }
+            }
+            connectGuestHybrid(
+                provisionalCode = cleanedCode.ifBlank { "DIRECT" },
+                wireRoomCode = cleanedCode,
+                hostUid = lanMatch?.endpoint?.hostUid ?: "",
+                roomName = lanMatch?.endpoint?.roomName ?: "Direct Kitchen (${directAddr.first})",
+                hostName = lanMatch?.endpoint?.hostName ?: "Host",
+                worldIndex = lanMatch?.endpoint?.worldIndex ?: 0,
+                levelIndex = lanMatch?.endpoint?.levelIndex ?: 0,
+                maxPlayers = lanMatch?.endpoint?.maxPlayers ?: 4,
+                directTargets = targets,
+                relayUrl = RelayConfigParser.resolveRelayUrl(),
+                useCloud = false
+            )
+            return
+        }
+
+        if (cleanedCode.length < 4 || cleanedCode.length > 12) {
+            _statusMessage.value = "Enter a 6-character code or Host IP:Port (e.g. 192.168.1.42:41234)."
+            return
+        }
+
         val prof = currentProfile()
         viewModelScope.launch {
             _busy.value = true
-            repository.joinRoom(
-                rawCode = code,
-                playerName = prof.displayName,
-                chefSkinId = prof.chefSkinId,
-                equippedOutfitId = prof.equippedOutfitId
-            ).fold(
-                onSuccess = { cleanCode ->
-                    _activeRoomCode.value = cleanCode
+            // 3. Try Firestore Cloud lookup when signed in
+            if (canUseCloudRooms) {
+                val res = repository.joinRoom(
+                    rawCode = cleanedCode,
+                    playerName = prof.displayName,
+                    chefSkinId = prof.chefSkinId,
+                    equippedOutfitId = prof.equippedOutfitId
+                )
+                if (res.isSuccess) {
+                    val code = res.getOrThrow()
+                    currentRoomUsesCloud = true
+                    _hybridRoom.value = null
+                    _hybridPlayers.value = emptyList()
+                    _hybridChat.value = emptyList()
+                    lastDirectTargets = emptyList()
+                    lastRelayUrl = RelayConfigParser.resolveRelayUrl()
+                    lastUseWebRtcFallback = true
+                    val hello = JoinHelloPacket(
+                        userId = currentUserId,
+                        displayName = prof.displayName,
+                        chefSkinId = prof.chefSkinId,
+                        equippedOutfitId = prof.equippedOutfitId,
+                        trailId = prof.equippedTrailId,
+                        roomCode = code
+                    )
+                    hybridAdapter?.configureGuestJoin(
+                        hello = hello,
+                        directTargets = emptyList(),
+                        relayUrl = lastRelayUrl,
+                        useWebRtcFallback = true
+                    )
+                    observedActiveRoomCode = code
+                    _activeRoomCode.value = code
                     _currentScreen.value = AppScreen.LOBBY
                     bgm.setTrack(BgmTrack.LOBBY)
-                },
-                onFailure = { err ->
-                    _statusMessage.value = err.localizedMessage ?: "Could not connect to room"
+                    _busy.value = false
+                    return@launch
+                } else if (!relayConfigured) {
+                    _busy.value = false
+                    _statusMessage.value = res.exceptionOrNull()?.localizedMessage ?: "Could not connect to room"
+                    return@launch
                 }
-            )
-            _busy.value = false
+            }
+
+            // 4. Relay-only code join (works across separate ISPs without Google Sign-In)
+            if (relayConfigured) {
+                _busy.value = false
+                connectGuestHybrid(
+                    provisionalCode = cleanedCode,
+                    wireRoomCode = cleanedCode,
+                    hostUid = "",
+                    roomName = "Kitchen $cleanedCode",
+                    hostName = "Host",
+                    worldIndex = 0,
+                    levelIndex = 0,
+                    maxPlayers = 4,
+                    directTargets = emptyList(),
+                    relayUrl = RelayConfigParser.resolveRelayUrl(),
+                    useCloud = false
+                )
+            } else {
+                _busy.value = false
+                _statusMessage.value = "Room '$cleanedCode' wasn't found on Wi-Fi. Enter Host IP:Port (or configure Relay / Sign in for internet rooms)."
+            }
         }
+    }
+
+    private fun connectGuestHybrid(
+        provisionalCode: String,
+        wireRoomCode: String,
+        hostUid: String,
+        roomName: String,
+        hostName: String,
+        worldIndex: Int,
+        levelIndex: Int,
+        maxPlayers: Int,
+        directTargets: List<Pair<String, Int>>,
+        relayUrl: String,
+        useCloud: Boolean
+    ) {
+        val prof = currentProfile()
+        currentRoomUsesCloud = useCloud
+        lastDirectTargets = directTargets
+        lastRelayUrl = relayUrl
+        lastUseWebRtcFallback = useCloud
+
+        val hello = JoinHelloPacket(
+            userId = currentUserId,
+            displayName = prof.displayName,
+            chefSkinId = prof.chefSkinId,
+            equippedOutfitId = prof.equippedOutfitId,
+            trailId = prof.equippedTrailId,
+            roomCode = wireRoomCode
+        )
+        hybridAdapter?.configureGuestJoin(
+            hello = hello,
+            directTargets = directTargets,
+            relayUrl = relayUrl,
+            useWebRtcFallback = useCloud
+        )
+
+        val provisionalPlayer = RoomPlayer(
+            id = currentUserId,
+            userId = currentUserId,
+            displayName = prof.displayName,
+            chefSkinId = prof.chefSkinId,
+            equippedOutfitId = prof.equippedOutfitId,
+            colorIndex = 1L,
+            ready = false,
+            memberUids = listOf(currentUserId)
+        )
+        val provisionalRoom = MultiplayerRoom(
+            id = provisionalCode,
+            roomCode = provisionalCode,
+            hostId = hostUid,
+            hostName = hostName,
+            roomName = roomName,
+            worldIndex = worldIndex.toLong(),
+            levelIndex = levelIndex.toLong(),
+            status = "waiting",
+            publicRoom = false,
+            maxPlayers = maxPlayers.toLong(),
+            memberUids = listOf(currentUserId),
+            playerCount = 1L
+        )
+        _hybridChat.value = emptyList()
+        _hybridPlayers.value = listOf(provisionalPlayer)
+        _hybridRoom.value = provisionalRoom
+        observedActiveRoomCode = provisionalCode
+        _activeRoomCode.value = provisionalCode
+        _currentScreen.value = AppScreen.LOBBY
+        bgm.setTrack(BgmTrack.LOBBY)
     }
 
     fun selectLobbyLevel(worldIndex: Int, levelIndex: Int) {
         val room = activeRoom.value ?: return
         if (room.hostId != currentUserId) return
-        viewModelScope.launch {
-            repository.updateLobbyConfig(
-                roomCode = room.roomCode,
-                worldIndex = worldIndex,
-                levelIndex = levelIndex,
-                memberUids = room.memberUids
-            )
+        val updated = room.copy(
+            worldIndex = worldIndex.coerceIn(0, 5).toLong(),
+            levelIndex = levelIndex.coerceIn(0, 3).toLong()
+        )
+        _hybridRoom.value = updated
+        broadcastHostLobbyState()
+        if (currentRoomUsesCloud && canUseCloudRooms) {
+            viewModelScope.launch {
+                repository.updateLobbyConfig(
+                    roomCode = room.roomCode,
+                    worldIndex = worldIndex,
+                    levelIndex = levelIndex,
+                    memberUids = room.memberUids
+                )
+            }
         }
     }
 
@@ -765,14 +1251,38 @@ class KitchenViewModel(
         val room = activeRoom.value ?: return
         val me = roomPlayers.value.firstOrNull { it.userId == currentUserId }
         val nextReady = !(me?.ready ?: false)
-        viewModelScope.launch {
-            repository.toggleReady(room.roomCode, nextReady, room.memberUids)
+        if (room.hostId == currentUserId) {
+            val updated = _hybridPlayers.value.map {
+                if (it.userId == currentUserId) it.copy(ready = nextReady) else it
+            }
+            _hybridPlayers.value = updated
+            broadcastHostLobbyState()
+        } else {
+            _hybridPlayers.value = _hybridPlayers.value.map {
+                if (it.userId == currentUserId) it.copy(ready = nextReady) else it
+            }
+            realNetworkAdapter.sendReliableToHost(
+                LobbyCommandPacket(
+                    userId = currentUserId,
+                    cmd = LobbyCommandPacket.CMD_READY,
+                    ready = nextReady
+                ).toJson()
+            )
+        }
+        if (currentRoomUsesCloud && canUseCloudRooms) {
+            viewModelScope.launch {
+                repository.toggleReady(room.roomCode, nextReady, room.memberUids)
+            }
         }
     }
 
     fun hostStartMatch() {
         val room = activeRoom.value ?: return
         if (room.hostId != currentUserId) return
+        val playingRoom = room.copy(status = "playing")
+        _hybridRoom.value = playingRoom
+        broadcastHostLobbyState()
+
         localActionSeq++
         realNetworkAdapter.broadcastReliableToClients(
             ReliableGameEventPacket(
@@ -780,14 +1290,17 @@ class KitchenViewModel(
                 kind = ReliableGameEventPacket.KIND_MATCH_START
             ).toJson()
         )
-        viewModelScope.launch {
-            repository.updateLobbyConfig(
-                roomCode = room.roomCode,
-                worldIndex = room.worldIndex.toInt(),
-                levelIndex = room.levelIndex.toInt(),
-                status = "playing",
-                memberUids = room.memberUids
-            )
+        startOnlineKitchenSession(playingRoom)
+        if (currentRoomUsesCloud && canUseCloudRooms) {
+            viewModelScope.launch {
+                repository.updateLobbyConfig(
+                    roomCode = room.roomCode,
+                    worldIndex = room.worldIndex.toInt(),
+                    levelIndex = room.levelIndex.toInt(),
+                    status = "playing",
+                    memberUids = room.memberUids
+                )
+            }
         }
     }
 
@@ -795,6 +1308,10 @@ class KitchenViewModel(
         val room = activeRoom.value ?: return
         if (room.hostId != currentUserId) return
         stopSimulationAndSync()
+        val waitingRoom = room.copy(status = "waiting")
+        _hybridRoom.value = waitingRoom
+        broadcastHostLobbyState()
+
         localActionSeq++
         realNetworkAdapter.broadcastReliableToClients(
             ReliableGameEventPacket(
@@ -802,31 +1319,67 @@ class KitchenViewModel(
                 kind = ReliableGameEventPacket.KIND_RETURN_LOBBY
             ).toJson()
         )
-        viewModelScope.launch {
-            repository.updateLobbyConfig(
-                roomCode = room.roomCode,
-                worldIndex = room.worldIndex.toInt(),
-                levelIndex = room.levelIndex.toInt(),
-                status = "waiting",
-                memberUids = room.memberUids
-            )
+        bgm.setTrack(BgmTrack.LOBBY)
+        _currentScreen.value = AppScreen.LOBBY
+        if (currentRoomUsesCloud && canUseCloudRooms) {
+            viewModelScope.launch {
+                repository.updateLobbyConfig(
+                    roomCode = room.roomCode,
+                    worldIndex = room.worldIndex.toInt(),
+                    levelIndex = room.levelIndex.toInt(),
+                    status = "waiting",
+                    memberUids = room.memberUids
+                )
+            }
         }
     }
 
     fun sendChat(text: String, callout: Boolean = false) {
+        val cleanText = text.trim().take(240)
+        if (cleanText.isEmpty()) return
         val room = activeRoom.value ?: return
         val prof = currentProfile()
-        viewModelScope.launch {
-            repository.sendChatMessage(
-                roomCode = room.roomCode,
+        if (room.hostId == currentUserId) {
+            val pkt = LobbyChatPacket(
+                id = "${currentUserId}_${System.currentTimeMillis()}_${_hybridChat.value.size}",
+                senderId = currentUserId,
                 senderName = prof.displayName,
-                text = text,
-                callout = callout,
-                memberUids = room.memberUids
-            ).onFailure { err ->
-                _statusMessage.value = err.localizedMessage ?: "Chat failed"
+                text = cleanText,
+                callout = callout
+            )
+            appendHybridChat(pkt, room.memberUids)
+            realNetworkAdapter.broadcastReliableToClients(pkt.toJson())
+        } else {
+            val sentP2p = realNetworkAdapter.getDiagnostics().isActiveLink
+            if (sentP2p) {
+                realNetworkAdapter.sendReliableToHost(
+                    LobbyCommandPacket(
+                        userId = currentUserId,
+                        cmd = LobbyCommandPacket.CMD_CHAT,
+                        text = cleanText,
+                        callout = callout
+                    ).toJson()
+                )
+            } else if (currentRoomUsesCloud && canUseCloudRooms) {
+                viewModelScope.launch {
+                    repository.sendChatMessage(
+                        roomCode = room.roomCode,
+                        senderName = prof.displayName,
+                        text = cleanText,
+                        callout = callout,
+                        memberUids = room.memberUids
+                    ).onFailure { err ->
+                        _statusMessage.value = err.localizedMessage ?: "Chat failed"
+                    }
+                }
             }
         }
+    }
+
+    private fun appendHybridChat(pkt: LobbyChatPacket, memberUids: List<String>) {
+        val cur = _hybridChat.value
+        if (cur.any { it.id == pkt.id }) return
+        _hybridChat.value = (cur + pkt.toChatMessage(memberUids)).takeLast(60)
     }
 
     fun toggleMicVoiceChat() {
@@ -869,17 +1422,12 @@ class KitchenViewModel(
 
     fun leaveCurrentRoom() {
         val room = activeRoom.value
-        stopSimulationAndSync()
-        stopRoomP2pAndService()
-        heartbeatJob?.cancel()
-        heartbeatJob = null
-        voiceChat.resetRoomVoiceState()
-        _activeRoomCode.value = null
-        observedActiveRoomCode = null
-        lastSyncedMemberUids = emptyList()
-        _currentScreen.value = AppScreen.MULTIPLAYER_HUB
-        bgm.setTrack(BgmTrack.LOBBY)
-        if (room != null) {
+        if (room != null && room.hostId == currentUserId) {
+            _hybridRoom.value = room.copy(status = "finished")
+            broadcastHostLobbyState()
+        }
+        leaveRoomLocalCleanup()
+        if (room != null && currentRoomUsesCloud && canUseCloudRooms) {
             val wasHost = room.hostId == currentUserId
             viewModelScope.launch {
                 repository.leaveOrCloseRoom(room)
@@ -895,6 +1443,11 @@ class KitchenViewModel(
         heartbeatJob = null
         voiceChat.resetRoomVoiceState()
         _activeRoomCode.value = null
+        _hybridRoom.value = null
+        _hybridPlayers.value = emptyList()
+        _hybridChat.value = emptyList()
+        hybridPeerHelloMap.clear()
+        currentRoomUsesCloud = false
         observedActiveRoomCode = null
         lastSyncedMemberUids = emptyList()
         _currentScreen.value = AppScreen.MULTIPLAYER_HUB
@@ -911,24 +1464,81 @@ class KitchenViewModel(
 
         if (isHost) {
             applicationContext?.let { ctx ->
-                KitchenHostService.start(ctx, room.roomCode, roomPlayers.value.size.coerceAtLeast(1))
+                KitchenHostService.start(
+                    ctx,
+                    room.roomCode,
+                    roomPlayers.value.size.coerceAtLeast(1),
+                    hostedEndpoint.value?.shareAddress()
+                )
             }
             voiceChat.setSessionTransportState(inRoom = true, voiceChannelOpen = false)
             realNetworkAdapter.startHost(
                 roomCode = room.roomCode,
                 hostUid = currentUserId,
                 onClientConnected = { clientUid ->
-                    Log.d(TAG, "P2P Client Connected: $clientUid")
-                    applicationContext?.let { ctx ->
-                        KitchenHostService.start(ctx, room.roomCode, roomPlayers.value.size.coerceAtLeast(1))
+                    Log.d(TAG, "Peer Connected to Host Server: $clientUid")
+                    if (_hybridPlayers.value.none { it.userId == clientUid }) {
+                        val hello = hybridPeerHelloMap[clientUid] ?: JoinHelloPacket(
+                            userId = clientUid,
+                            displayName = "Chef ${clientUid.takeLast(4).uppercase()}",
+                            roomCode = room.roomCode
+                        )
+                        upsertHybridPeerFromHello(hello)
+                    } else {
+                        broadcastHostLobbyState()
                     }
-                    // Immediately push current world snapshot if a match is active
+                    _hybridRoom.value?.let { curRoom ->
+                        realNetworkAdapter.sendReliableToClient(
+                            clientUid,
+                            currentLobbyStatePacket(curRoom, _hybridPlayers.value).toJson()
+                        )
+                    }
+                    for (chatMsg in _hybridChat.value.takeLast(16)) {
+                        realNetworkAdapter.sendReliableToClient(
+                            clientUid,
+                            LobbyChatPacket(
+                                id = chatMsg.id,
+                                senderId = chatMsg.senderId,
+                                senderName = chatMsg.senderName,
+                                text = chatMsg.text,
+                                callout = chatMsg.callout
+                            ).toJson()
+                        )
+                    }
+                    applicationContext?.let { ctx ->
+                        KitchenHostService.start(
+                            ctx,
+                            room.roomCode,
+                            roomPlayers.value.size.coerceAtLeast(1),
+                            hostedEndpoint.value?.shareAddress()
+                        )
+                    }
+                    // Immediately push match start & reliable keyframe if a match is already running
                     currentSimulation?.takeIf { !it.isSoloMode && it.isHostAuthoritative }?.let { sim ->
-                        realNetworkAdapter.broadcastUnreliableToClients(sim.exportWorldSnapshot(sim.tickCount).toJson())
+                        realNetworkAdapter.sendReliableToClient(
+                            clientUid,
+                            ReliableGameEventPacket(
+                                eventSeq = ++localActionSeq,
+                                kind = ReliableGameEventPacket.KIND_MATCH_START
+                            ).toJson()
+                        )
+                        realNetworkAdapter.sendReliableToClient(
+                            clientUid,
+                            sim.exportWorldSnapshotSafe().toJson()
+                        )
                     }
                 },
                 onClientDisconnected = { clientUid ->
-                    Log.d(TAG, "P2P Client Disconnected: $clientUid")
+                    Log.d(TAG, "Peer Disconnected from Host Server: $clientUid")
+                    hybridPeerHelloMap.remove(clientUid)
+                    val remaining = _hybridPlayers.value.filter { it.userId != clientUid }
+                    val memberUids = remaining.map { it.userId }
+                    _hybridPlayers.value = remaining.map { it.copy(memberUids = memberUids) }
+                    _hybridRoom.value = _hybridRoom.value?.copy(
+                        memberUids = memberUids,
+                        playerCount = remaining.size.coerceAtLeast(1).toLong()
+                    )
+                    broadcastHostLobbyState()
                     currentSimulation?.enqueuePeerDisconnected(clientUid)
                     voiceChat.removeSpeaker(clientUid)
                 },
@@ -944,17 +1554,39 @@ class KitchenViewModel(
                 }
             )
         } else {
+            val wireCode = if (room.roomCode == "DIRECT") "" else room.roomCode
+            val prof = currentProfile()
+            val hello = JoinHelloPacket(
+                userId = currentUserId,
+                displayName = prof.displayName,
+                chefSkinId = prof.chefSkinId,
+                equippedOutfitId = prof.equippedOutfitId,
+                trailId = prof.equippedTrailId,
+                roomCode = wireCode
+            )
+            hybridAdapter?.configureGuestJoin(
+                hello = hello,
+                directTargets = lastDirectTargets,
+                relayUrl = lastRelayUrl,
+                useWebRtcFallback = lastUseWebRtcFallback
+            )
             voiceChat.setSessionTransportState(inRoom = true, voiceChannelOpen = false)
             realNetworkAdapter.connectClient(
-                roomCode = room.roomCode,
+                roomCode = wireCode,
                 clientUid = currentUserId,
                 hostUid = room.hostId,
                 onConnected = {
-                    Log.d(TAG, "P2P Connected to Host: ${room.hostId}")
+                    Log.d(TAG, "Connected to Host Server (${room.hostId})")
                     _directP2PFailedMessage.value = null
+                    val ackEp = hybridAdapter?.latestLobbyAck?.value?.endpoint
+                    if (ackEp != null) {
+                        adoptResolvedEndpointOnGuest(ackEp)
+                    }
+                    // Send hello reliably in case transport was WebRTC/Relay without initial hello payload
+                    realNetworkAdapter.sendReliableToHost(hello.toJson())
                 },
                 onDisconnected = { reason ->
-                    Log.w(TAG, "P2P Disconnected from Host: $reason")
+                    Log.w(TAG, "Disconnected from Host Server: $reason")
                     _directP2PFailedMessage.value = reason
                 },
                 onPacketReceived = { senderUid, packetJson, isReliable ->
@@ -971,9 +1603,33 @@ class KitchenViewModel(
         }
     }
 
+    private fun adoptResolvedEndpointOnGuest(ep: HostEndpoint) {
+        val current = _hybridRoom.value
+        p2pSessionRoomCode = ep.roomCode
+        p2pSessionHostId = ep.hostUid
+        observedActiveRoomCode = ep.roomCode
+        _hybridRoom.value = (current ?: MultiplayerRoom()).copy(
+            id = ep.roomCode,
+            roomCode = ep.roomCode,
+            hostId = ep.hostUid,
+            hostName = ep.hostName,
+            roomName = ep.roomName,
+            worldIndex = ep.worldIndex.toLong(),
+            levelIndex = ep.levelIndex.toLong(),
+            status = ep.status,
+            maxPlayers = ep.maxPlayers.toLong(),
+            playerCount = ep.playerCount.toLong()
+        )
+        if (_activeRoomCode.value != ep.roomCode) {
+            _activeRoomCode.value = ep.roomCode
+        }
+    }
+
     private fun syncVoiceStatusFromDiagnostics(d: ConnectionDiagnostics) {
         val inRoom = _activeRoomCode.value != null
-        val vocOpen = d.dataChannelStates.contains("voc:OPEN", ignoreCase = true)
+        val vocOpen = d.voiceReady ||
+            d.dataChannelStates.contains("voc:OPEN", ignoreCase = true) ||
+            d.isActiveLink
         val reconnecting = d.iceState.equals("Reconnecting", ignoreCase = true)
         voiceChat.setSessionTransportState(
             inRoom = inRoom,
@@ -1014,6 +1670,86 @@ class KitchenViewModel(
             val json = JSONObject(packetJson)
             val sim = currentSimulation
             when (json.optString("t")) {
+                JoinHelloPacket.TYPE -> {
+                    if (!isHost) return
+                    val hello = JoinHelloPacket.fromJson(json) ?: return
+                    if (hello.userId != senderUid && senderUid.isNotBlank()) return
+                    upsertHybridPeerFromHello(hello)
+                }
+                LobbyCommandPacket.TYPE -> {
+                    if (!isHost) return
+                    val cmd = LobbyCommandPacket.fromJson(json) ?: return
+                    if (cmd.userId != senderUid && senderUid.isNotBlank()) return
+                    when (cmd.cmd) {
+                        LobbyCommandPacket.CMD_READY -> {
+                            _hybridPlayers.value = _hybridPlayers.value.map { p ->
+                                if (p.userId == cmd.userId) p.copy(ready = cmd.ready) else p
+                            }
+                            broadcastHostLobbyState()
+                        }
+                        LobbyCommandPacket.CMD_CHAT -> {
+                            val cleanText = cmd.text.trim().take(240)
+                            if (cleanText.isNotEmpty()) {
+                                val senderName = _hybridPlayers.value
+                                    .firstOrNull { it.userId == cmd.userId }?.displayName ?: "Chef"
+                                val chatPkt = LobbyChatPacket(
+                                    id = "${cmd.userId}_${System.currentTimeMillis()}_${_hybridChat.value.size}",
+                                    senderId = cmd.userId,
+                                    senderName = senderName,
+                                    text = cleanText,
+                                    callout = cmd.callout
+                                )
+                                appendHybridChat(chatPkt, _hybridRoom.value?.memberUids ?: emptyList())
+                                realNetworkAdapter.broadcastReliableToClients(chatPkt.toJson())
+                            }
+                        }
+                    }
+                }
+                LobbyStatePacket.TYPE -> {
+                    if (isHost) return
+                    val lobbyPkt = LobbyStatePacket.fromJson(json) ?: return
+                    val newRoom = lobbyPkt.toMultiplayerRoom()
+                    val members = newRoom.memberUids
+                    val mappedPlayers = lobbyPkt.players.map { it.toRoomPlayer(members) }
+                    p2pSessionRoomCode = newRoom.roomCode
+                    p2pSessionHostId = newRoom.hostId
+                    observedActiveRoomCode = newRoom.roomCode
+                    _hybridPlayers.value = mappedPlayers
+                    _hybridRoom.value = newRoom
+                    if (_activeRoomCode.value != newRoom.roomCode) {
+                        _activeRoomCode.value = newRoom.roomCode
+                    }
+                    if (newRoom.status == "playing" && _currentScreen.value == AppScreen.LOBBY) {
+                        viewModelScope.launch { startOnlineKitchenSession(newRoom) }
+                    } else if (newRoom.status == "waiting" && _currentScreen.value == AppScreen.GAME && currentSimulation?.isSoloMode == false) {
+                        viewModelScope.launch {
+                            stopSimulationAndSync()
+                            bgm.setTrack(BgmTrack.LOBBY)
+                            _currentScreen.value = AppScreen.LOBBY
+                        }
+                    } else if (newRoom.status == "finished") {
+                        viewModelScope.launch {
+                            leaveRoomLocalCleanup()
+                            _statusMessage.value = "Host closed the kitchen room."
+                        }
+                    }
+                }
+                LobbyChatPacket.TYPE -> {
+                    if (isHost) return
+                    val chatPkt = LobbyChatPacket.fromJson(json) ?: return
+                    appendHybridChat(chatPkt, _hybridRoom.value?.memberUids ?: emptyList())
+                }
+                KeyframeRequestPacket.TYPE -> {
+                    if (!isHost) return
+                    val req = KeyframeRequestPacket.fromJson(json) ?: return
+                    val targetUid = if (senderUid.isNotBlank()) senderUid else req.userId
+                    sim?.takeIf { it.isHostAuthoritative && !it.isSoloMode }?.let { s ->
+                        realNetworkAdapter.sendReliableToClient(
+                            targetUid,
+                            s.exportWorldSnapshotSafe().toJson()
+                        )
+                    }
+                }
                 PlayerInputPacket.TYPE -> {
                     if (!isHost) return
                     val input = PlayerInputPacket.fromJson(json) ?: return
@@ -1027,6 +1763,7 @@ class KitchenViewModel(
                 WorldSnapshotPacket.TYPE -> {
                     if (isHost) return
                     val snap = WorldSnapshotPacket.fromJson(json) ?: return
+                    lastSnapshotAppliedAtMs = System.currentTimeMillis()
                     sim?.takeIf { !it.isHostAuthoritative && !it.isSoloMode }?.enqueueWorldSnapshot(snap)
                 }
                 ReliableGameEventPacket.TYPE -> {
@@ -1063,9 +1800,11 @@ class KitchenViewModel(
         _lastShiftReward.value = null
         localInputSeq = 0L
         localActionSeq = 0L
+        lastSnapshotAppliedAtMs = System.currentTimeMillis()
         val level = com.example.model.LevelCatalog.get(room.worldIndex.toInt(), room.levelIndex.toInt())
         val isHost = room.hostId == currentUserId
-        val localTrail = ChefTrail.fromId(currentProfile().equippedTrailId)
+        val prof = currentProfile()
+        val localTrail = ChefTrail.fromId(prof.equippedTrailId)
         val sim = KitchenSimulation(
             level = level,
             isSoloMode = false,
@@ -1077,7 +1816,21 @@ class KitchenViewModel(
             autoAssistEnabled = _settingsState.value.sousChefAutoAssist
             particleQuality = _resolvedRenderProfile.value.particleQuality
         }
-        sim.syncRosterFromRoomPlayers(roomPlayers.value, localTrail)
+        val initialRoster = roomPlayers.value.ifEmpty {
+            listOf(
+                RoomPlayer(
+                    id = currentUserId,
+                    userId = currentUserId,
+                    displayName = prof.displayName,
+                    chefSkinId = prof.chefSkinId,
+                    equippedOutfitId = prof.equippedOutfitId,
+                    colorIndex = if (isHost) 0L else 1L,
+                    ready = true,
+                    memberUids = listOf(currentUserId)
+                )
+            )
+        }
+        sim.syncRosterFromRoomPlayers(initialRoster, localTrail)
         currentSimulation = sim
         resetHudTracker()
         _hudState.value = sim.buildHudState()
@@ -1087,11 +1840,21 @@ class KitchenViewModel(
             isHurryUp = false
         )
 
-        // Ensure direct WebRTC P2P is connected (reuses warm Lobby peer connections when already live)
+        // Ensure host/guest transport is active (reuses warm Lobby connections when already live)
         ensureRoomP2pConnected(room, forceRestart = false)
+
+        if (isHost) {
+            realNetworkAdapter.broadcastReliableToClients(sim.exportWorldSnapshotSafe().toJson())
+        } else {
+            realNetworkAdapter.sendReliableToHost(
+                KeyframeRequestPacket(userId = currentUserId, lastTick = -1L).toJson()
+            )
+        }
 
         netSyncJob?.cancel()
         netSyncJob = viewModelScope.launch {
+            var hostKeyframeTicks = 0
+            var lastKeyframeReqAtMs = 0L
             while (isActive && _currentScreen.value == AppScreen.GAME) {
                 val s = currentSimulation ?: break
                 if (s.isHostAuthoritative) {
@@ -1101,6 +1864,11 @@ class KitchenViewModel(
                     val events = s.drainOutgoingEvents()
                     for (evt in events) {
                         realNetworkAdapter.broadcastReliableToClients(evt.toJson())
+                    }
+                    hostKeyframeTicks++
+                    if (events.isNotEmpty() || hostKeyframeTicks >= 40) {
+                        hostKeyframeTicks = 0
+                        realNetworkAdapter.broadcastReliableToClients(s.exportWorldSnapshotSafe().toJson())
                     }
                     delay(25)
                 } else {
@@ -1124,6 +1892,18 @@ class KitchenViewModel(
                             )
                             realNetworkAdapter.sendUnreliableToHost(fallbackInput.toJson())
                         }
+                    }
+                    val now = System.currentTimeMillis()
+                    if ((s.lastAppliedSnapshotTick < 0L || now - lastSnapshotAppliedAtMs > 1200L) &&
+                        now - lastKeyframeReqAtMs > 850L
+                    ) {
+                        lastKeyframeReqAtMs = now
+                        realNetworkAdapter.sendReliableToHost(
+                            KeyframeRequestPacket(
+                                userId = currentUserId,
+                                lastTick = s.lastAppliedSnapshotTick
+                            ).toJson()
+                        )
                     }
                     delay(33)
                 }
@@ -1303,6 +2083,7 @@ class KitchenViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        stopLanDiscovery()
         stopSimulationAndSync()
         stopRoomP2pAndService()
         heartbeatJob?.cancel()

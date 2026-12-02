@@ -118,8 +118,9 @@ fun AppContent() {
             onPlayOffline = { offlineSoloSession = true }
         )
     } else {
-        val uid = user?.uid ?: LocalOfflineStore.OFFLINE_UID
-        val displayName = user?.displayName ?: "Head Chef"
+        val offlineUid = remember(context) { LocalOfflineStore(context).getOrCreateOfflineUid() }
+        val uid = user?.uid ?: offlineUid
+        val displayName = user?.displayName ?: "Chef ${offlineUid.takeLast(4).uppercase()}"
         key(uid) {
             val viewModel: KitchenViewModel = viewModel(
                 key = uid,

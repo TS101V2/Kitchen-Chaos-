@@ -33,9 +33,10 @@ class KitchenHostService : Service() {
 
         val roomCode = intent?.getStringExtra(EXTRA_ROOM_CODE) ?: "------"
         val chefsCount = intent?.getIntExtra(EXTRA_CHEFS_COUNT, 1) ?: 1
+        val endpointLabel = intent?.getStringExtra(EXTRA_ENDPOINT_LABEL)?.takeIf { it.isNotBlank() }
 
         createNotificationChannel()
-        val notification = buildNotification(roomCode, chefsCount)
+        val notification = buildNotification(roomCode, chefsCount, endpointLabel)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -69,7 +70,7 @@ class KitchenHostService : Service() {
         }
     }
 
-    private fun buildNotification(roomCode: String, chefsCount: Int): Notification {
+    private fun buildNotification(roomCode: String, chefsCount: Int, endpointLabel: String?): Notification {
         val launchIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -90,9 +91,10 @@ class KitchenHostService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
         )
 
+        val transportNote = endpointLabel ?: "LAN / Direct / Relay"
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Kitchen Chaos Host Server ($roomCode)")
-            .setContentText("Hosting shift • $chefsCount chef${if (chefsCount > 1) "s" else ""} connected (Direct P2P / TURN Relay)")
+            .setContentTitle("Kitchen Chaos Host ($roomCode)")
+            .setContentText("Hosting • $chefsCount chef${if (chefsCount > 1) "s" else ""} • $transportNote")
             .setSmallIcon(R.mipmap.ic_launcher)
             .setOngoing(true)
             .setContentIntent(pendingIntent)
@@ -107,12 +109,16 @@ class KitchenHostService : Service() {
         private const val NOTIFICATION_ID = 4041
         private const val EXTRA_ROOM_CODE = "extra_room_code"
         private const val EXTRA_CHEFS_COUNT = "extra_chefs_count"
+        private const val EXTRA_ENDPOINT_LABEL = "extra_endpoint_label"
         private const val ACTION_STOP = "com.example.network.ACTION_STOP_HOST"
 
-        fun start(context: Context, roomCode: String, chefsCount: Int = 1) {
+        fun start(context: Context, roomCode: String, chefsCount: Int = 1, endpointLabel: String? = null) {
             val intent = Intent(context, KitchenHostService::class.java).apply {
                 putExtra(EXTRA_ROOM_CODE, roomCode)
                 putExtra(EXTRA_CHEFS_COUNT, chefsCount)
+                if (!endpointLabel.isNullOrBlank()) {
+                    putExtra(EXTRA_ENDPOINT_LABEL, endpointLabel)
+                }
             }
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
