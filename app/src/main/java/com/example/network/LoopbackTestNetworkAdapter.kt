@@ -4,8 +4,8 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * High-performance in-memory loopback transport for automated JVM tests.
- * Accurately simulates star topology, unreliable/reliable/voice channels,
- * packet byte metrics, and peer disconnect/reconnect lifecycles.
+ * Accurately simulates star topology, unreliable/reliable/isolated voice channels,
+ * packet byte metrics, rate telemetry, and peer disconnect/reconnect lifecycles.
  */
 class LoopbackTestNetworkAdapter(
     val instanceId: String = "test_node"
@@ -14,10 +14,15 @@ class LoopbackTestNetworkAdapter(
     private var isHost = false
     private var myUid: String = ""
     private var currentRoomCode: String = ""
+    private val rateTracker = BandwidthAndLossTracker()
     private var diagnostics = ConnectionDiagnostics(
         mode = "Loopback",
         role = "Offline",
+        isConnected = true,
         isDirectConnected = true,
+        isRelayed = false,
+        connectionPathType = "Loopback",
+        relayStatus = "Loopback Test Mode",
         selectedCandidateType = "Loopback"
     )
 
@@ -26,6 +31,7 @@ class LoopbackTestNetworkAdapter(
     private var onHostConnectedCb: (() -> Unit)? = null
     private var onHostDisconnectedCb: ((String) -> Unit)? = null
     private var onPacketReceivedCb: ((String, String, Boolean) -> Unit)? = null
+    private var onVoicePacketReceivedCb: ((String, String) -> Unit)? = null
     private var onDiagnosticsUpdatedCb: ((ConnectionDiagnostics) -> Unit)? = null
 
     override fun startHost(
@@ -34,19 +40,22 @@ class LoopbackTestNetworkAdapter(
         onClientConnected: (clientUid: String) -> Unit,
         onClientDisconnected: (clientUid: String) -> Unit,
         onPacketReceived: (senderUid: String, packetJson: String, isReliable: Boolean) -> Unit,
-        onDiagnosticsUpdated: (diagnostics: ConnectionDiagnostics) -> Unit
+        onDiagnosticsUpdated: (diagnostics: ConnectionDiagnostics) -> Unit,
+        onVoicePacketReceived: ((senderUid: String, packetJson: String) -> Unit)?
     ) {
         isHost = true
         myUid = hostUid
         currentRoomCode = roomCode
+        rateTracker.reset()
         onClientConnectedCb = onClientConnected
         onClientDisconnectedCb = onClientDisconnected
         onPacketReceivedCb = onPacketReceived
+        onVoicePacketReceivedCb = onVoicePacketReceived
         onDiagnosticsUpdatedCb = onDiagnosticsUpdated
 
         sharedHubs.computeIfAbsent(roomCode) { RoomHub() }.registerHost(this)
         diagnostics = diagnostics.copy(
-            mode = "Host (P2P Server)",
+            mode = "Host (Player-Hosted Server)",
             role = "Host",
             roomCode = roomCode,
             localUid = hostUid,
@@ -54,7 +63,11 @@ class LoopbackTestNetworkAdapter(
             iceGatheringState = "Complete",
             dataChannelStates = "mov:OPEN evt:OPEN voc:OPEN",
             selectedCandidateType = "Loopback",
-            isDirectConnected = true
+            connectionPathType = "Loopback",
+            relayStatus = "Loopback Test Mode",
+            isConnected = true,
+            isDirectConnected = true,
+            isRelayed = false
         )
         onDiagnosticsUpdated(diagnostics)
     }
@@ -66,20 +79,23 @@ class LoopbackTestNetworkAdapter(
         onConnected: () -> Unit,
         onDisconnected: (reason: String) -> Unit,
         onPacketReceived: (senderUid: String, packetJson: String, isReliable: Boolean) -> Unit,
-        onDiagnosticsUpdated: (diagnostics: ConnectionDiagnostics) -> Unit
+        onDiagnosticsUpdated: (diagnostics: ConnectionDiagnostics) -> Unit,
+        onVoicePacketReceived: ((senderUid: String, packetJson: String) -> Unit)?
     ) {
         isHost = false
         myUid = clientUid
         currentRoomCode = roomCode
+        rateTracker.reset()
         onHostConnectedCb = onConnected
         onHostDisconnectedCb = onDisconnected
         onPacketReceivedCb = onPacketReceived
+        onVoicePacketReceivedCb = onVoicePacketReceived
         onDiagnosticsUpdatedCb = onDiagnosticsUpdated
 
         val hub = sharedHubs.computeIfAbsent(roomCode) { RoomHub() }
         hub.registerClient(clientUid, this)
         diagnostics = diagnostics.copy(
-            mode = "Client (P2P Connected)",
+            mode = "Guest (Connected to Host)",
             role = "Guest",
             roomCode = roomCode,
             localUid = clientUid,
@@ -87,7 +103,11 @@ class LoopbackTestNetworkAdapter(
             iceGatheringState = "Complete",
             dataChannelStates = "mov:OPEN evt:OPEN voc:OPEN",
             selectedCandidateType = "Loopback",
-            isDirectConnected = true
+            connectionPathType = "Loopback",
+            relayStatus = "Loopback Test Mode",
+            isConnected = true,
+            isDirectConnected = true,
+            isRelayed = false
         )
         onDiagnosticsUpdated(diagnostics)
         onConnected()
@@ -96,37 +116,37 @@ class LoopbackTestNetworkAdapter(
     override fun sendUnreliableToHost(packetJson: String) {
         if (packetJson.toByteArray(Charsets.UTF_8).size > WebRtcPacket.MAX_PACKET_BYTES) return
         recordSent(packetJson.length)
-        sharedHubs[currentRoomCode]?.sendToHost(myUid, packetJson, isReliable = false)
+        sharedHubs[currentRoomCode]?.sendToHost(myUid, packetJson, isReliable = false, isVoice = false)
     }
 
     override fun sendReliableToHost(packetJson: String) {
         if (packetJson.toByteArray(Charsets.UTF_8).size > WebRtcPacket.MAX_PACKET_BYTES) return
         recordSent(packetJson.length)
-        sharedHubs[currentRoomCode]?.sendToHost(myUid, packetJson, isReliable = true)
+        sharedHubs[currentRoomCode]?.sendToHost(myUid, packetJson, isReliable = true, isVoice = false)
     }
 
     override fun sendVoiceToHost(packetJson: String) {
         if (packetJson.toByteArray(Charsets.UTF_8).size > WebRtcPacket.MAX_PACKET_BYTES) return
         recordSent(packetJson.length)
-        sharedHubs[currentRoomCode]?.sendToHost(myUid, packetJson, isReliable = false)
+        sharedHubs[currentRoomCode]?.sendToHost(myUid, packetJson, isReliable = false, isVoice = true)
     }
 
     override fun broadcastUnreliableToClients(packetJson: String) {
         if (packetJson.toByteArray(Charsets.UTF_8).size > WebRtcPacket.MAX_PACKET_BYTES) return
         recordSent(packetJson.length)
-        sharedHubs[currentRoomCode]?.broadcastFromHost(packetJson, isReliable = false, excludeUid = null)
+        sharedHubs[currentRoomCode]?.broadcastFromHost(packetJson, isReliable = false, excludeUid = null, isVoice = false)
     }
 
     override fun broadcastReliableToClients(packetJson: String) {
         if (packetJson.toByteArray(Charsets.UTF_8).size > WebRtcPacket.MAX_PACKET_BYTES) return
         recordSent(packetJson.length)
-        sharedHubs[currentRoomCode]?.broadcastFromHost(packetJson, isReliable = true, excludeUid = null)
+        sharedHubs[currentRoomCode]?.broadcastFromHost(packetJson, isReliable = true, excludeUid = null, isVoice = false)
     }
 
     override fun broadcastVoiceToClients(packetJson: String, excludeUid: String?) {
         if (packetJson.toByteArray(Charsets.UTF_8).size > WebRtcPacket.MAX_PACKET_BYTES) return
         recordSent(packetJson.length)
-        sharedHubs[currentRoomCode]?.broadcastFromHost(packetJson, isReliable = false, excludeUid = excludeUid)
+        sharedHubs[currentRoomCode]?.broadcastFromHost(packetJson, isReliable = false, excludeUid = excludeUid, isVoice = true)
     }
 
     override fun sendReliableToClient(clientUid: String, packetJson: String) {
@@ -136,9 +156,13 @@ class LoopbackTestNetworkAdapter(
     }
 
     private fun recordSent(bytes: Int) {
+        val nextSent = diagnostics.bytesSent + bytes
+        val rates = rateTracker.updateSample(nextSent, diagnostics.bytesReceived)
         diagnostics = diagnostics.copy(
             packetsSent = diagnostics.packetsSent + 1,
-            bytesSent = diagnostics.bytesSent + bytes,
+            bytesSent = nextSent,
+            sendRateKBps = rates.sendRateKBps,
+            recvRateKBps = rates.recvRateKBps,
             lastPacketSentAtMs = System.currentTimeMillis()
         )
     }
@@ -155,19 +179,29 @@ class LoopbackTestNetworkAdapter(
         diagnostics = diagnostics.copy(
             iceState = "Closed",
             dataChannelStates = "mov:CLOSED evt:CLOSED voc:CLOSED",
+            isConnected = false,
             isDirectConnected = false,
+            isRelayed = false,
             connectedClients = 0
         )
         onDiagnosticsUpdatedCb?.invoke(diagnostics)
     }
 
-    fun dispatchPacket(senderUid: String, packetJson: String, isReliable: Boolean) {
+    fun dispatchPacket(senderUid: String, packetJson: String, isReliable: Boolean, isVoice: Boolean = false) {
+        val nextRecv = diagnostics.bytesReceived + packetJson.length
+        val rates = rateTracker.updateSample(diagnostics.bytesSent, nextRecv)
         diagnostics = diagnostics.copy(
             packetsReceived = diagnostics.packetsReceived + 1,
-            bytesReceived = diagnostics.bytesReceived + packetJson.length,
+            bytesReceived = nextRecv,
+            sendRateKBps = rates.sendRateKBps,
+            recvRateKBps = rates.recvRateKBps,
             lastPacketRecvAtMs = System.currentTimeMillis()
         )
-        onPacketReceivedCb?.invoke(senderUid, packetJson, isReliable)
+        if (isVoice && onVoicePacketReceivedCb != null) {
+            onVoicePacketReceivedCb?.invoke(senderUid, packetJson)
+        } else {
+            onPacketReceivedCb?.invoke(senderUid, packetJson, isReliable)
+        }
     }
 
     fun notifyClientJoined(clientUid: String) {
@@ -183,7 +217,13 @@ class LoopbackTestNetworkAdapter(
     }
 
     fun notifyHostDisconnected(reason: String) {
-        diagnostics = diagnostics.copy(isDirectConnected = false, iceState = "Closed", lastError = reason)
+        diagnostics = diagnostics.copy(
+            isConnected = false,
+            isDirectConnected = false,
+            isRelayed = false,
+            iceState = "Closed",
+            lastError = reason
+        )
         onDiagnosticsUpdatedCb?.invoke(diagnostics)
         onHostDisconnectedCb?.invoke(reason)
     }
@@ -226,19 +266,19 @@ class LoopbackTestNetworkAdapter(
             host?.notifyClientLeft(uid)
         }
 
-        fun sendToHost(fromUid: String, packet: String, isReliable: Boolean) {
-            host?.dispatchPacket(fromUid, packet, isReliable)
+        fun sendToHost(fromUid: String, packet: String, isReliable: Boolean, isVoice: Boolean) {
+            host?.dispatchPacket(fromUid, packet, isReliable, isVoice)
         }
 
-        fun broadcastFromHost(packet: String, isReliable: Boolean, excludeUid: String?) {
+        fun broadcastFromHost(packet: String, isReliable: Boolean, excludeUid: String?, isVoice: Boolean) {
             for ((uid, client) in clients) {
                 if (excludeUid != null && uid == excludeUid) continue
-                client.dispatchPacket(host?.myUid ?: "host", packet, isReliable)
+                client.dispatchPacket(host?.myUid ?: "host", packet, isReliable, isVoice)
             }
         }
 
         fun sendToClient(targetUid: String, fromUid: String, packet: String, isReliable: Boolean) {
-            clients[targetUid]?.dispatchPacket(fromUid, packet, isReliable)
+            clients[targetUid]?.dispatchPacket(fromUid, packet, isReliable, isVoice = false)
         }
     }
 }

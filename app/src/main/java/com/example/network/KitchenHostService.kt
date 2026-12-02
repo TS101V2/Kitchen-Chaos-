@@ -92,7 +92,7 @@ class KitchenHostService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Kitchen Chaos Host Server ($roomCode)")
-            .setContentText("Hosting shift • $chefsCount chef${if (chefsCount > 1) "s" else ""} connected (Direct P2P)")
+            .setContentText("Hosting shift • $chefsCount chef${if (chefsCount > 1) "s" else ""} connected (Direct P2P / TURN Relay)")
             .setSmallIcon(R.mipmap.ic_launcher)
             .setOngoing(true)
             .setContentIntent(pendingIntent)

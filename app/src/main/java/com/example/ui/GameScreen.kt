@@ -376,13 +376,18 @@ fun GameScreen(viewModel: KitchenViewModel) {
                     }
                 }
 
-                // WebRTC Direct P2P Status Pill (clickable for live Multiplayer & Voice diagnostics)
+                // WebRTC P2P / TURN Relay Status Pill (clickable for live Multiplayer & Voice diagnostics)
                 if (!hud.isSoloMode) {
                     val anyRemoteSpeaking = speakerStates.values.any { it.speaking }
+                    val pillColor = when {
+                        netDiagnostics.isRelayed -> SaffronGold
+                        netDiagnostics.isActiveLink -> BasilGreen
+                        else -> FlameTerracotta
+                    }
                     Surface(
                         color = Color(0xE0261712),
                         shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.2.dp, if (netDiagnostics.isDirectConnected) BasilGreen else FlameTerracotta),
+                        border = BorderStroke(1.2.dp, pillColor),
                         modifier = Modifier
                             .clickable { diagnosticsOpen = true }
                             .testTag("game_p2p_diagnostics_pill")
@@ -395,10 +400,14 @@ fun GameScreen(viewModel: KitchenViewModel) {
                             Box(
                                 modifier = Modifier
                                     .size(7.dp)
-                                    .background(if (netDiagnostics.isDirectConnected) BasilGreen else FlameTerracotta, CircleShape)
+                                    .background(pillColor, CircleShape)
                             )
                             Text(
-                                text = if (netDiagnostics.isDirectConnected) "P2P ${netDiagnostics.rttMs}ms" else netDiagnostics.iceState,
+                                text = when {
+                                    netDiagnostics.isRelayed -> "TURN ${netDiagnostics.rttMs}ms"
+                                    netDiagnostics.isActiveLink -> "P2P ${netDiagnostics.rttMs}ms"
+                                    else -> netDiagnostics.iceState
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White
@@ -1017,18 +1026,18 @@ fun GameScreen(viewModel: KitchenViewModel) {
             androidx.compose.material3.AlertDialog(
                 onDismissRequest = { viewModel.dismissDirectP2PFailedDialog() },
                 title = {
-                    Text("Direct P2P Connectivity Note", fontWeight = FontWeight.ExtraBold, color = EspressoInk)
+                    Text("Host Connection Interrupted", fontWeight = FontWeight.ExtraBold, color = EspressoInk)
                 },
                 text = {
                     Text(
-                        text = "${p2pError}\n\nKitchen Chaos uses player-hosted direct WebRTC networking via STUN without relying on continuous Firebase state streaming. If direct NAT traversal fails between your network and the host, try connecting over Wi-Fi or checking if UPnP is enabled on your router.",
+                        text = "${p2pError}\n\nKitchen Chaos connects directly to the host device via STUN and automatically falls back to TURN relay when symmetric NAT or carrier firewalls block hole punching. Tap Reconnect to trigger a fresh ICE negotiation.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = EspressoInk
                     )
                 },
                 confirmButton = {
                     androidx.compose.material3.TextButton(onClick = { viewModel.retryDirectP2PConnection() }) {
-                        Text("Retry Direct P2P", color = FlameTerracotta, fontWeight = FontWeight.Bold)
+                        Text("Reconnect Now", color = FlameTerracotta, fontWeight = FontWeight.Bold)
                     }
                 },
                 dismissButton = {

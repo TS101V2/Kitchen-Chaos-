@@ -913,11 +913,12 @@ class KitchenViewModel(
             applicationContext?.let { ctx ->
                 KitchenHostService.start(ctx, room.roomCode, roomPlayers.value.size.coerceAtLeast(1))
             }
+            voiceChat.setSessionTransportState(inRoom = true, voiceChannelOpen = false)
             realNetworkAdapter.startHost(
                 roomCode = room.roomCode,
                 hostUid = currentUserId,
                 onClientConnected = { clientUid ->
-                    Log.d(TAG, "Direct P2P Client Connected: $clientUid")
+                    Log.d(TAG, "P2P Client Connected: $clientUid")
                     applicationContext?.let { ctx ->
                         KitchenHostService.start(ctx, room.roomCode, roomPlayers.value.size.coerceAtLeast(1))
                     }
@@ -927,27 +928,33 @@ class KitchenViewModel(
                     }
                 },
                 onClientDisconnected = { clientUid ->
-                    Log.d(TAG, "Direct P2P Client Disconnected: $clientUid")
+                    Log.d(TAG, "P2P Client Disconnected: $clientUid")
                     currentSimulation?.enqueuePeerDisconnected(clientUid)
+                    voiceChat.removeSpeaker(clientUid)
                 },
                 onPacketReceived = { senderUid, packetJson, isReliable ->
                     routeIncomingPacket(isHost = true, senderUid = senderUid, packetJson = packetJson, isReliable = isReliable)
                 },
                 onDiagnosticsUpdated = { d ->
                     _rawNetworkDiagnostics.value = d
+                    syncVoiceStatusFromDiagnostics(d)
+                },
+                onVoicePacketReceived = { senderUid, packetJson ->
+                    handleIsolatedVoicePacket(isHost = true, senderUid = senderUid, packetJson = packetJson)
                 }
             )
         } else {
+            voiceChat.setSessionTransportState(inRoom = true, voiceChannelOpen = false)
             realNetworkAdapter.connectClient(
                 roomCode = room.roomCode,
                 clientUid = currentUserId,
                 hostUid = room.hostId,
                 onConnected = {
-                    Log.d(TAG, "Direct P2P Connected to Host: ${room.hostId}")
+                    Log.d(TAG, "P2P Connected to Host: ${room.hostId}")
                     _directP2PFailedMessage.value = null
                 },
                 onDisconnected = { reason ->
-                    Log.w(TAG, "Direct P2P Disconnected from Host: $reason")
+                    Log.w(TAG, "P2P Disconnected from Host: $reason")
                     _directP2PFailedMessage.value = reason
                 },
                 onPacketReceived = { senderUid, packetJson, isReliable ->
@@ -955,8 +962,44 @@ class KitchenViewModel(
                 },
                 onDiagnosticsUpdated = { d ->
                     _rawNetworkDiagnostics.value = d
+                    syncVoiceStatusFromDiagnostics(d)
+                },
+                onVoicePacketReceived = { senderUid, packetJson ->
+                    handleIsolatedVoicePacket(isHost = false, senderUid = senderUid, packetJson = packetJson)
                 }
             )
+        }
+    }
+
+    private fun syncVoiceStatusFromDiagnostics(d: ConnectionDiagnostics) {
+        val inRoom = _activeRoomCode.value != null
+        val vocOpen = d.dataChannelStates.contains("voc:OPEN", ignoreCase = true)
+        val reconnecting = d.iceState.equals("Reconnecting", ignoreCase = true)
+        voiceChat.setSessionTransportState(
+            inRoom = inRoom,
+            voiceChannelOpen = vocOpen,
+            isReconnecting = reconnecting,
+            errorMsg = if (!vocOpen && d.iceState.contains("Fail", ignoreCase = true)) d.lastError else null
+        )
+    }
+
+    private fun handleIsolatedVoicePacket(
+        isHost: Boolean,
+        senderUid: String,
+        packetJson: String
+    ) {
+        if (packetJson.length > WebRtcPacket.MAX_PACKET_BYTES) return
+        try {
+            val json = JSONObject(packetJson)
+            if (json.optString("t") != VoiceFramePacket.TYPE) return
+            val frame = VoiceFramePacket.fromJson(json) ?: return
+            if (isHost && frame.userId != senderUid) return
+            voiceChat.handleIncomingP2pVoiceFrame(currentUserId, frame)
+            if (isHost) {
+                realNetworkAdapter.broadcastVoiceToClients(packetJson, excludeUid = senderUid)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Error handling isolated voice packet", e)
         }
     }
 
@@ -971,14 +1014,6 @@ class KitchenViewModel(
             val json = JSONObject(packetJson)
             val sim = currentSimulation
             when (json.optString("t")) {
-                VoiceFramePacket.TYPE -> {
-                    val frame = VoiceFramePacket.fromJson(json) ?: return
-                    if (isHost && frame.userId != senderUid) return
-                    voiceChat.handleIncomingP2pVoiceFrame(currentUserId, frame)
-                    if (isHost) {
-                        realNetworkAdapter.broadcastVoiceToClients(packetJson, excludeUid = senderUid)
-                    }
-                }
                 PlayerInputPacket.TYPE -> {
                     if (!isHost) return
                     val input = PlayerInputPacket.fromJson(json) ?: return

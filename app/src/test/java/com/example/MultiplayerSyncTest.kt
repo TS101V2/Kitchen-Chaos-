@@ -13,8 +13,12 @@ import com.example.model.ItemPrepState
 import com.example.model.LevelCatalog
 import com.example.model.RoomPlayer
 import com.example.model.StationType
-import com.example.network.DirectCandidateEvaluator
+import com.example.network.BandwidthAndLossTracker
+import com.example.network.CandidatePairEvaluator
+import com.example.network.IceFailureDiagnostics
+import com.example.network.IceServerConfigParser
 import com.example.network.LoopbackTestNetworkAdapter
+import com.example.network.NetworkPathKind
 import com.example.network.PlayerActionPacket
 import com.example.network.PlayerInputPacket
 import com.example.network.ReliableGameEventPacket
@@ -48,15 +52,16 @@ class MultiplayerSyncTest {
     )
 
     @Test
-    fun `loopback transport routes host-client channels enforces max packet size and excludes voice sender`() {
+    fun `loopback transport routes isolated voice callback separately from gameplay and enforces max packet size`() {
         LoopbackTestNetworkAdapter.clearHubs()
         val host = LoopbackTestNetworkAdapter("host_1")
         val guestA = LoopbackTestNetworkAdapter("guest_a")
         val guestB = LoopbackTestNetworkAdapter("guest_b")
 
-        val hostRecv = mutableListOf<Triple<String, String, Boolean>>()
-        val guestARecv = mutableListOf<Pair<String, Boolean>>()
-        val guestBRecv = mutableListOf<Pair<String, Boolean>>()
+        val hostGameRecv = mutableListOf<Triple<String, String, Boolean>>()
+        val guestAGameRecv = mutableListOf<Pair<String, Boolean>>()
+        val guestBGameRecv = mutableListOf<Pair<String, Boolean>>()
+        val guestBVoiceRecv = mutableListOf<String>()
         val disconnectedOnHost = mutableListOf<String>()
 
         host.startHost(
@@ -64,8 +69,9 @@ class MultiplayerSyncTest {
             hostUid = "host_1",
             onClientConnected = {},
             onClientDisconnected = { disconnectedOnHost.add(it) },
-            onPacketReceived = { sender, json, reliable -> hostRecv.add(Triple(sender, json, reliable)) },
-            onDiagnosticsUpdated = {}
+            onPacketReceived = { sender, json, reliable -> hostGameRecv.add(Triple(sender, json, reliable)) },
+            onDiagnosticsUpdated = {},
+            onVoicePacketReceived = { _, _ -> }
         )
         guestA.connectClient(
             roomCode = "ROOM42",
@@ -73,8 +79,9 @@ class MultiplayerSyncTest {
             hostUid = "host_1",
             onConnected = {},
             onDisconnected = {},
-            onPacketReceived = { _, json, reliable -> guestARecv.add(json to reliable) },
-            onDiagnosticsUpdated = {}
+            onPacketReceived = { _, json, reliable -> guestAGameRecv.add(json to reliable) },
+            onDiagnosticsUpdated = {},
+            onVoicePacketReceived = { _, _ -> }
         )
         guestB.connectClient(
             roomCode = "ROOM42",
@@ -82,25 +89,27 @@ class MultiplayerSyncTest {
             hostUid = "host_1",
             onConnected = {},
             onDisconnected = {},
-            onPacketReceived = { _, json, reliable -> guestBRecv.add(json to reliable) },
-            onDiagnosticsUpdated = {}
+            onPacketReceived = { _, json, reliable -> guestBGameRecv.add(json to reliable) },
+            onDiagnosticsUpdated = {},
+            onVoicePacketReceived = { _, json -> guestBVoiceRecv.add(json) }
         )
 
         guestA.sendUnreliableToHost("{\"t\":\"in\"}")
         guestA.sendReliableToHost("{\"t\":\"act\"}")
-        assertEquals(2, hostRecv.size)
-        assertFalse(hostRecv[0].third)
-        assertTrue(hostRecv[1].third)
+        assertEquals(2, hostGameRecv.size)
+        assertFalse(hostGameRecv[0].third)
+        assertTrue(hostGameRecv[1].third)
 
-        // Relay voice excluding sender guest_a -> only guest_b receives it
+        // Voice broadcast goes strictly to isolated onVoicePacketReceived, NOT gameplay callback, and excludes sender
         host.broadcastVoiceToClients("{\"t\":\"voice\"}", excludeUid = "guest_a")
-        assertEquals(0, guestARecv.size)
-        assertEquals(1, guestBRecv.size)
+        assertEquals(0, guestAGameRecv.size)
+        assertEquals(0, guestBGameRecv.size)
+        assertEquals(1, guestBVoiceRecv.size)
 
         // Oversized packets > MAX_PACKET_BYTES must be dropped cleanly
         val hugePayload = "x".repeat(WebRtcPacket.MAX_PACKET_BYTES + 128)
         guestA.sendUnreliableToHost(hugePayload)
-        assertEquals(2, hostRecv.size)
+        assertEquals(2, hostGameRecv.size)
 
         guestA.disconnect()
         assertEquals(listOf("guest_a"), disconnectedOnHost)
@@ -112,20 +121,17 @@ class MultiplayerSyncTest {
         val queue = RemoteIceCandidateQueue<String>()
         val applied = mutableListOf<String>()
 
-        // Enqueue before remote SDP is set
         assertTrue(queue.enqueueOrApply("peerA", "cand_1", hasRemoteDescription = false, parse = { it }, apply = { applied.add(it) }))
         assertFalse(queue.enqueueOrApply("peerA", "cand_1", hasRemoteDescription = false, parse = { it }, apply = { applied.add(it) }))
         assertTrue(queue.enqueueOrApply("peerA", "cand_2", hasRemoteDescription = false, parse = { it }, apply = { applied.add(it) }))
         assertEquals(2, queue.pendingCount("peerA"))
         assertTrue(applied.isEmpty())
 
-        // Flushing when remote description is set drains queued items in order
         val flushedCount = queue.flushPending("peerA") { applied.add(it) }
         assertEquals(2, flushedCount)
         assertEquals(listOf("cand_1", "cand_2"), applied)
         assertEquals(0, queue.pendingCount("peerA"))
 
-        // Post-SDP deduplication still catches previously queued candidates
         assertFalse(queue.enqueueOrApply("peerA", "cand_1", hasRemoteDescription = true, parse = { it }, apply = { applied.add(it) }))
         assertTrue(queue.enqueueOrApply("peerA", "cand_3", hasRemoteDescription = true, parse = { it }, apply = { applied.add(it) }))
         assertEquals(listOf("cand_1", "cand_2", "cand_3"), applied)
@@ -135,14 +141,78 @@ class MultiplayerSyncTest {
     }
 
     @Test
-    fun `direct candidate evaluator accepts host and srflx paths and rejects relay`() {
-        val directResult = DirectCandidateEvaluator.evaluate("srflx", "host")
-        assertTrue(directResult.isDirect)
-        assertNull(directResult.errorReason)
+    fun `candidate pair evaluator classifies LAN, STUN direct, and TURN relay fallback cleanly`() {
+        val lan = CandidatePairEvaluator.evaluate("host", "host")
+        assertTrue(lan.isConnected)
+        assertTrue(lan.isDirect)
+        assertFalse(lan.isRelayed)
+        assertEquals(NetworkPathKind.DIRECT_LAN, lan.pathKind)
+        assertNull(lan.errorReason)
 
-        val relayResult = DirectCandidateEvaluator.evaluate("relay", "srflx")
-        assertFalse(relayResult.isDirect)
-        assertNotNull(relayResult.errorReason)
+        val stun = CandidatePairEvaluator.evaluate("srflx", "host")
+        assertTrue(stun.isConnected)
+        assertTrue(stun.isDirect)
+        assertFalse(stun.isRelayed)
+        assertEquals(NetworkPathKind.DIRECT_STUN, stun.pathKind)
+        assertNull(stun.errorReason)
+
+        val relay = CandidatePairEvaluator.evaluate("relay", "srflx")
+        assertTrue(relay.isConnected)
+        assertFalse(relay.isDirect)
+        assertTrue(relay.isRelayed)
+        assertEquals(NetworkPathKind.RELAYED_TURN, relay.pathKind)
+        assertNull(relay.errorReason)
+    }
+
+    @Test
+    fun `ice server config parser handles empty fallback, missing credentials, and multi-transport turn urls`() {
+        val noTurn = IceServerConfigParser.parse("", "", "")
+        assertFalse(noTurn.relayConfigured)
+        assertTrue(noTurn.stunServers.size >= 5)
+        assertTrue(noTurn.turnServers.isEmpty())
+        assertTrue(noTurn.relayStatus.contains("Not Configured", ignoreCase = true))
+
+        val missingCreds = IceServerConfigParser.parse("turn:turn.example.com:3478?transport=udp", "", "")
+        assertFalse(missingCreds.relayConfigured)
+        assertTrue(missingCreds.relayStatus.contains("Misconfigured", ignoreCase = true))
+
+        val validTurn = IceServerConfigParser.parse(
+            "turn:turn.example.com:3478?transport=udp,turns:turn.example.com:5349?transport=tcp,stun:extra.stun.example.com:3478",
+            "kitchen_user",
+            "secret_pass"
+        )
+        assertTrue(validTurn.relayConfigured)
+        assertEquals(1, validTurn.turnServers.size)
+        assertEquals(2, validTurn.turnServers.first().urls.size)
+        assertEquals("kitchen_user", validTurn.turnServers.first().username)
+        assertTrue(validTurn.stunServers.any { it.urls.first().contains("extra.stun.example.com") })
+
+        val noTurnFailMsg = IceFailureDiagnostics.formatIceFailed("host", turnConfigured = false, turnSummary = "None")
+        assertTrue(noTurnFailMsg.contains("TURN_SERVER_URLS"))
+        val withTurnFailMsg = IceFailureDiagnostics.formatIceFailed("host", turnConfigured = true, turnSummary = "turn.example.com")
+        assertTrue(withTurnFailMsg.contains("TURN relay"))
+    }
+
+    @Test
+    fun `bandwidth and loss tracker computes tx rx rates and packet loss from probe timeouts and rtp counters`() {
+        val tracker = BandwidthAndLossTracker()
+        tracker.recordPingSent(1L, nowMs = 1000L)
+        tracker.recordPingSent(2L, nowMs = 1000L)
+        val rtt = tracker.recordPongReceived(1L, clientTs = 940L, nowMs = 1000L)
+        assertEquals(60L, rtt)
+
+        val snap1 = tracker.updateSample(bytesSent = 1024L, bytesRecv = 2048L, nowMs = 1000L)
+        assertEquals(0f, snap1.packetLossPct, 0.01f)
+
+        // At 5000ms (>3000ms after ping 2 sent), ping 2 expires -> 1 of 2 evaluated pings lost = 50%
+        val snap2 = tracker.updateSample(
+            bytesSent = 1024L + 10240L, // +10 KB over 4s = 2.5 KB/s
+            bytesRecv = 2048L + 20480L, // +20 KB over 4s = 5.0 KB/s
+            nowMs = 5000L
+        )
+        assertEquals(2.5f, snap2.sendRateKBps, 0.1f)
+        assertEquals(5.0f, snap2.recvRateKBps, 0.1f)
+        assertEquals(50.0f, snap2.packetLossPct, 0.1f)
     }
 
     @Test
@@ -156,7 +226,6 @@ class MultiplayerSyncTest {
                 nowMs = 1000L
             )
         )
-        // Duplicate seq within same session is rejected
         assertFalse(
             tracker.acceptFrame(
                 localUid = "host_1",
@@ -164,7 +233,6 @@ class MultiplayerSyncTest {
                 nowMs = 1050L
             )
         )
-        // Out-of-order older seq is rejected
         assertFalse(
             tracker.acceptFrame(
                 localUid = "host_1",
@@ -172,7 +240,6 @@ class MultiplayerSyncTest {
                 nowMs = 1060L
             )
         )
-        // Local own packets are never played back
         assertFalse(
             tracker.acceptFrame(
                 localUid = "host_1",
@@ -190,7 +257,6 @@ class MultiplayerSyncTest {
             )
         )
 
-        // Stale speaking indicator clears after timeout
         val pruned = tracker.pruneStaleSpeaking(nowMs = 3000L, staleMs = 700L)
         assertFalse(pruned["guest_2"]!!.speaking)
     }
@@ -231,7 +297,6 @@ class MultiplayerSyncTest {
             hostSim.update(0.033f, joyX = 1f, joyY = 0f, choppingHeld = false)
             hostSim.pollLatestHostSnapshot()?.let { guestSim.enqueueWorldSnapshot(it) }
         }
-        // Settle both simulations cleanly with final snapshot so reconciliation & interpolation converge
         repeat(6) {
             guestSim.update(0.033f, joyX = 0f, joyY = 0f, choppingHeld = false)
             guestSim.consumeLatestOutboundInput()?.let { hostSim.enqueueClientInput("guest_2", it) }
@@ -268,13 +333,12 @@ class MultiplayerSyncTest {
         val crateCell = (0 until level.height).flatMap { z -> (0 until level.width).map { x -> hostSim.grid[z][x] } }
             .first { it.type == StationType.CRATE }
         val hostGuestChef = hostSim.chefs.first { it.id == "guest_2" }
-        hostSim.enqueuePeerDisconnected("guest_2") // clears held joystick input first
+        hostSim.enqueuePeerDisconnected("guest_2")
         hostSim.update(0.016f, 0f, 0f, false)
         hostGuestChef.x = crateCell.x + 0.5f
         hostGuestChef.z = crateCell.z + 1.0f
         hostGuestChef.facingYaw = kotlin.math.PI.toFloat()
 
-        // Guest sends interact action twice with duplicate seq -> only processed once
         val pickAct = PlayerActionPacket(userId = "guest_2", seq = 1L, actionType = "interact")
         hostSim.enqueueClientAction("guest_2", pickAct)
         hostSim.enqueueClientAction("guest_2", pickAct)
@@ -288,7 +352,6 @@ class MultiplayerSyncTest {
             guestSim.chefs.first { it.id == "guest_2" }.holdingItem?.ingredient?.type
         )
 
-        // Place item on chopping board, ignite + extinguish fire, place floor item & confirm guest syncs everything
         val boardCell = (0 until level.height).flatMap { z -> (0 until level.width).map { x -> hostSim.grid[z][x] } }
             .first { it.type == StationType.CHOPPING_BOARD }
         hostGuestChef.x = boardCell.x + 0.5f
@@ -296,7 +359,6 @@ class MultiplayerSyncTest {
         hostGuestChef.facingYaw = kotlin.math.PI.toFloat()
         hostSim.enqueueClientAction("guest_2", PlayerActionPacket("guest_2", seq = 2L, actionType = "interact"))
         hostSim.update(0.05f, 0f, 0f, false)
-        // Guest holds chop button via input packets
         repeat(25) {
             hostSim.enqueueClientInput(
                 "guest_2",
@@ -309,7 +371,6 @@ class MultiplayerSyncTest {
         assertEquals(ItemPrepState.CHOPPED, boardCell.item?.ingredient?.state)
         assertEquals(ItemPrepState.CHOPPED, guestSim.grid[boardCell.z][boardCell.x].item?.ingredient?.state)
 
-        // Fire ignition -> clear fire sync (verifies `onFire = false` resets on guest)
         boardCell.onFire = true
         hostSim.floorItems.add(
             FloorItem(
@@ -352,7 +413,6 @@ class MultiplayerSyncTest {
         assertEquals(hostSim.orders.map { it.id }, guestSim.orders.map { it.id })
         assertFalse(guestSim.prepTimerPaused)
 
-        // Reliable event deduplication check
         val dupEvent = ReliableGameEventPacket(eventSeq = 10L, kind = ReliableGameEventPacket.KIND_SFX, payload = "serve")
         guestSim.enqueueReliableGameEvent(dupEvent)
         guestSim.enqueueReliableGameEvent(dupEvent)

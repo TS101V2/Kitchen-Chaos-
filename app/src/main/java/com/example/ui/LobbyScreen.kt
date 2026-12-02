@@ -222,13 +222,15 @@ fun LobbyScreen(viewModel: KitchenViewModel) {
                             fontWeight = FontWeight.Bold,
                             color = CocoaMuted
                         )
+                        val pillColor = when {
+                            netDiagnostics.isRelayed -> SaffronGold
+                            netDiagnostics.isActiveLink -> BasilGreen
+                            else -> FlameTerracotta
+                        }
                         Surface(
                             color = Color(0xFFFFF4E6),
                             shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(
-                                1.2.dp,
-                                if (netDiagnostics.isDirectConnected) BasilGreen else FlameTerracotta
-                            ),
+                            border = BorderStroke(1.2.dp, pillColor),
                             modifier = Modifier
                                 .clickable { diagnosticsOpen = true }
                                 .testTag("lobby_p2p_status_button")
@@ -241,13 +243,14 @@ fun LobbyScreen(viewModel: KitchenViewModel) {
                                 Box(
                                     modifier = Modifier
                                         .size(6.dp)
-                                        .background(
-                                            if (netDiagnostics.isDirectConnected) BasilGreen else FlameTerracotta,
-                                            CircleShape
-                                        )
+                                        .background(pillColor, CircleShape)
                                 )
                                 Text(
-                                    text = if (netDiagnostics.isDirectConnected) "P2P ${netDiagnostics.rttMs}ms" else "P2P: ${netDiagnostics.iceState}",
+                                    text = when {
+                                        netDiagnostics.isRelayed -> "TURN ${netDiagnostics.rttMs}ms"
+                                        netDiagnostics.isActiveLink -> "P2P ${netDiagnostics.rttMs}ms"
+                                        else -> "NET: ${netDiagnostics.iceState}"
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.Bold,
                                     color = EspressoInk

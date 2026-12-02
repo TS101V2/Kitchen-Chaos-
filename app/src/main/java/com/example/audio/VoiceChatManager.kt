@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -28,6 +29,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.sqrt
+
+enum class VoiceSessionStatus(val label: String) {
+    IDLE("Idle"),
+    JOINING("Connecting"),
+    CONNECTED("Connected"),
+    RECONNECTING("Reconnecting"),
+    ERROR("Error")
+}
 
 data class VoiceSpeakerState(
     val userId: String,
@@ -60,7 +69,7 @@ class VoiceFrameTracker {
                 userId = frame.userId,
                 displayName = frame.displayName.ifBlank { prev?.displayName ?: "Chef" },
                 speaking = frame.speaking,
-                audioLevel = if (frame.speaking) frame.audioLevel.toFloat().coerceIn(0f, 1f) else 0f,
+                audioLevel = if (frame.speaking) frame.audioLevel.coerceIn(0f, 1f) else 0f,
                 sessionId = if (frame.sessionId > 0L) frame.sessionId else (prev?.sessionId ?: 0L),
                 lastSeq = frame.seq,
                 lastUpdatedMs = nowMs
@@ -98,8 +107,9 @@ class VoiceFrameTracker {
 }
 
 /**
- * Real-time P2P Voice Chat engine using Android AudioRecord + AudioTrack
- * with 8kHz IMA-ADPCM compression transported over WebRTC DataChannels.
+ * Independent real-time Voice Chat engine using Android AudioRecord + AudioTrack
+ * with 16kHz wideband IMA-ADPCM (40ms low-latency chunks) + hardware AEC/NS
+ * transported over an isolated WebRTC channel completely decoupled from gameplay state.
  */
 class VoiceChatManager(
     appContext: Context? = null
@@ -113,10 +123,10 @@ class VoiceChatManager(
     private var playbackJob: Job? = null
     private var pruneJob: Job? = null
     private val playbackQueue = Channel<VoiceFramePacket>(
-        capacity = 32,
+        capacity = 48,
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
-    private val speakerTracks = HashMap<String, AudioTrack>()
+    private val speakerTracks = HashMap<String, Pair<Int, AudioTrack>>()
     private val tracker = VoiceFrameTracker()
 
     @Volatile
@@ -143,6 +153,14 @@ class VoiceChatManager(
     @Volatile
     private var savedSpeakerphoneOn: Boolean? = null
 
+    @Volatile
+    private var audioFocusGranted = false
+
+    private var audioFocusRequest: AudioFocusRequest? = null
+
+    private val _sessionStatus = MutableStateFlow(VoiceSessionStatus.IDLE)
+    val sessionStatus = _sessionStatus.asStateFlow()
+
     private val _micEnabled = MutableStateFlow(false)
     val micEnabled = _micEnabled.asStateFlow()
 
@@ -155,16 +173,42 @@ class VoiceChatManager(
     private val _speakerStates = MutableStateFlow<Map<String, VoiceSpeakerState>>(emptyMap())
     val speakerStates = _speakerStates.asStateFlow()
 
-    private val _voiceDiagnostics = MutableStateFlow("Idle (mic off)")
+    private val _voiceDiagnostics = MutableStateFlow("Idle")
     val voiceDiagnostics = _voiceDiagnostics.asStateFlow()
 
     @Volatile
     private var voiceGain: Float = 0.90f
 
+    @Volatile
+    private var lastTransportError: String? = null
+
     fun bindContext(context: Context) {
         if (contextRef == null) {
             contextRef = context.applicationContext
         }
+    }
+
+    fun setSessionTransportState(
+        inRoom: Boolean,
+        voiceChannelOpen: Boolean,
+        isReconnecting: Boolean = false,
+        errorMsg: String? = null
+    ) {
+        lastTransportError = errorMsg
+        val nextStatus = when {
+            !inRoom -> VoiceSessionStatus.IDLE
+            !errorMsg.isNullOrBlank() && !voiceChannelOpen -> VoiceSessionStatus.ERROR
+            isReconnecting -> VoiceSessionStatus.RECONNECTING
+            voiceChannelOpen -> VoiceSessionStatus.CONNECTED
+            else -> VoiceSessionStatus.JOINING
+        }
+        if (_sessionStatus.value != nextStatus) {
+            _sessionStatus.value = nextStatus
+            if (nextStatus == VoiceSessionStatus.CONNECTED) {
+                ensurePlaybackPipeline()
+            }
+        }
+        updateDiagnosticsSummary()
     }
 
     fun setSpeakerMuted(muted: Boolean) {
@@ -176,6 +220,18 @@ class VoiceChatManager(
 
     fun setVoiceVolume(volume: Float) {
         voiceGain = volume.coerceIn(0f, 1f)
+    }
+
+    fun removeSpeaker(userId: String) {
+        tracker.removeSpeaker(userId)
+        _speakerStates.value = tracker.snapshot()
+        speakerTracks.remove(userId)?.second?.let { track ->
+            runCatching {
+                track.stop()
+                track.release()
+            }
+        }
+        updateDiagnosticsSummary()
     }
 
     @SuppressLint("MissingPermission")
@@ -192,16 +248,16 @@ class VoiceChatManager(
         activeSessionId = nextSession
         outgoingSeq = 0L
         _micEnabled.value = true
-        updateDiagnosticsSummary("Mic active (8kHz ADPCM, 160ms)")
+        updateDiagnosticsSummary("Mic active (16kHz wideband, 40ms)")
 
         recordJob = scope.launch {
-            val sampleRate = 8000
-            val chunkSamples = 1280 // 160ms low-latency chunks (~644 bytes ADPCM)
+            val sampleRate = DEFAULT_SAMPLE_RATE
+            val chunkSamples = CHUNK_SAMPLES // 40ms at 16kHz (~324B ADPCM)
             val minBuf = AudioRecord.getMinBufferSize(
                 sampleRate,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT
-            ).coerceAtLeast(chunkSamples * 4)
+            ).coerceAtLeast(chunkSamples * 6)
 
             var recorder: AudioRecord? = null
             var aec: AcousticEchoCanceler? = null
@@ -217,6 +273,7 @@ class VoiceChatManager(
                 if (recorder.state != AudioRecord.STATE_INITIALIZED) {
                     Log.w(TAG, "AudioRecord failed to initialize")
                     _micEnabled.value = false
+                    _sessionStatus.value = VoiceSessionStatus.ERROR
                     updateDiagnosticsSummary("AudioRecord init failed")
                     return@launch
                 }
@@ -237,7 +294,7 @@ class VoiceChatManager(
                         if (read > 0) offset += read else break
                     }
                     if (offset <= 0) {
-                        delay(40)
+                        delay(20)
                         continue
                     }
 
@@ -250,11 +307,11 @@ class VoiceChatManager(
                     val normalized = (rms * 5.0f).coerceIn(0f, 1f)
                     _localLevel.value = normalized
 
-                    val isTalking = normalized > 0.035f
+                    val isTalking = normalized > 0.03f
                     if (isTalking) {
                         silentCount = 0
                         val seq = ++outgoingSeq
-                        val adpcm = encodeAdpcm(pcm, offset)
+                        val adpcm = encodeAdpcm(pcm, offset, sampleRate)
                         val b64 = Base64.encodeToString(adpcm, Base64.NO_WRAP)
                         framesSent++
                         onFrameReady(
@@ -271,7 +328,7 @@ class VoiceChatManager(
                         updateDiagnosticsSummary()
                     } else {
                         silentCount++
-                        if (silentCount == 2) {
+                        if (silentCount == 4) { // ~160ms tail before signaling silence
                             val seq = ++outgoingSeq
                             framesSent++
                             onFrameReady(
@@ -391,11 +448,12 @@ class VoiceChatManager(
                     for (frame in playbackQueue) {
                         val gain = voiceGain
                         if (_speakerMuted.value || gain <= 0.01f) continue
-                        val track = getOrCreateSpeakerTrack(frame.userId) ?: continue
                         try {
                             val bytes = Base64.decode(frame.audioData, Base64.NO_WRAP)
+                            val sampleRate = decodeSampleRate(bytes)
                             val pcm = decodeAdpcm(bytes)
                             if (pcm.isEmpty()) continue
+                            val track = getOrCreateSpeakerTrack(frame.userId, sampleRate) ?: continue
                             if (gain < 0.99f) {
                                 for (i in pcm.indices) {
                                     pcm[i] = (pcm[i] * gain).toInt()
@@ -433,14 +491,19 @@ class VoiceChatManager(
         }
     }
 
-    private fun getOrCreateSpeakerTrack(speakerUid: String): AudioTrack? {
-        speakerTracks[speakerUid]?.let { existing ->
-            if (existing.state == AudioTrack.STATE_INITIALIZED) return existing
-            try { existing.release() } catch (_: Throwable) {}
+    private fun getOrCreateSpeakerTrack(speakerUid: String, sampleRate: Int): AudioTrack? {
+        speakerTracks[speakerUid]?.let { (cachedRate, existing) ->
+            if (cachedRate == sampleRate && existing.state == AudioTrack.STATE_INITIALIZED) {
+                return existing
+            }
+            try {
+                existing.stop()
+                existing.release()
+            } catch (_: Throwable) {
+            }
             speakerTracks.remove(speakerUid)
         }
         return try {
-            val sampleRate = 8000
             val minBuf = AudioTrack.getMinBufferSize(
                 sampleRate,
                 AudioFormat.CHANNEL_OUT_MONO,
@@ -464,7 +527,7 @@ class VoiceChatManager(
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
             track.play()
-            speakerTracks[speakerUid] = track
+            speakerTracks[speakerUid] = sampleRate to track
             track
         } catch (e: Throwable) {
             Log.w(TAG, "Speaker AudioTrack init failed for $speakerUid: ${e.message}")
@@ -473,7 +536,7 @@ class VoiceChatManager(
     }
 
     private fun releaseAllSpeakerTracks() {
-        speakerTracks.values.forEach { track ->
+        speakerTracks.values.forEach { (_, track) ->
             try {
                 track.stop()
                 track.release()
@@ -489,6 +552,7 @@ class VoiceChatManager(
         try {
             val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
             if (active) {
+                requestVoiceAudioFocus(am)
                 if (savedAudioMode == null) {
                     savedAudioMode = am.mode
                 }
@@ -513,6 +577,7 @@ class VoiceChatManager(
                     am.isSpeakerphoneOn = true
                 }
             } else {
+                abandonVoiceAudioFocus(am)
                 savedSpeakerphoneOn?.let { prev ->
                     am.isSpeakerphoneOn = prev
                 }
@@ -527,18 +592,67 @@ class VoiceChatManager(
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun requestVoiceAudioFocus(am: AudioManager) {
+        if (audioFocusGranted) return
+        val res = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val req = audioFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setAcceptsDelayedFocusGain(true)
+                .setOnAudioFocusChangeListener { change ->
+                    if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                        if (_micEnabled.value) stopCapture()
+                    }
+                }
+                .build()
+                .also { audioFocusRequest = it }
+            am.requestAudioFocus(req)
+        } else {
+            am.requestAudioFocus(
+                { change ->
+                    if (change == AudioManager.AUDIOFOCUS_LOSS && _micEnabled.value) {
+                        stopCapture()
+                    }
+                },
+                AudioManager.STREAM_VOICE_CALL,
+                AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+            )
+        }
+        audioFocusGranted = res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+    }
+
+    @Suppress("DEPRECATION")
+    private fun abandonVoiceAudioFocus(am: AudioManager) {
+        if (!audioFocusGranted) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+        } else {
+            am.abandonAudioFocus(null)
+        }
+        audioFocusGranted = false
+    }
+
     private fun updateDiagnosticsSummary(overrideStatus: String? = null) {
+        val status = _sessionStatus.value.label
         val activeSpeakers = _speakerStates.value.values.count { it.speaking }
-        val micLabel = if (_micEnabled.value) "Mic ON (sess=${activeSessionId % 10000})" else "Mic OFF"
+        val micLabel = if (_micEnabled.value) "Mic ON" else "Mic OFF"
         val spkLabel = if (_speakerMuted.value) "Spk MUTED" else "Spk ON"
-        val base = overrideStatus ?: "$micLabel • $spkLabel • RX talking=$activeSpeakers"
-        _voiceDiagnostics.value = "$base • tx=$framesSent rx=$framesReceived play=$framesPlayed drop=$framesRejected"
+        val base = overrideStatus ?: "$status • $micLabel • $spkLabel • RX talking=$activeSpeakers"
+        val errSuffix = lastTransportError?.let { " • $it" } ?: ""
+        _voiceDiagnostics.value = "$base • tx=$framesSent rx=$framesReceived play=$framesPlayed drop=$framesRejected$errSuffix"
     }
 
     fun resetRoomVoiceState() {
         stopCapture()
         tracker.clear()
         _speakerStates.value = emptyMap()
+        _sessionStatus.value = VoiceSessionStatus.IDLE
+        lastTransportError = null
         playbackJob?.cancel()
         playbackJob = null
         pruneJob?.cancel()
@@ -560,10 +674,12 @@ class VoiceChatManager(
     }
 
     // ------------------------------------------------------------------------
-    // IMA-ADPCM 4-BIT CODEC (4:1 compression, crisp voice at 8kHz)
+    // IMA-ADPCM 4-BIT CODEC (4:1 compression; supports 8kHz legacy & 16kHz wideband)
     // ------------------------------------------------------------------------
     companion object {
         private const val TAG = "VoiceChat"
+        const val DEFAULT_SAMPLE_RATE = 16000
+        const val CHUNK_SAMPLES = 640 // 40ms low-latency frame at 16kHz
 
         private val INDEX_TABLE = intArrayOf(
             -1, -1, -1, -1, 2, 4, 6, 8,
@@ -581,14 +697,20 @@ class VoiceChatManager(
             15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
         )
 
-        fun encodeAdpcm(pcm: ShortArray, length: Int): ByteArray {
+        fun decodeSampleRate(adpcm: ByteArray): Int {
+            if (adpcm.size < 4) return 8000
+            val encoded = adpcm[2].toInt() and 0xFF
+            return if (encoded in 80..240) encoded * 100 else 8000
+        }
+
+        fun encodeAdpcm(pcm: ShortArray, length: Int, sampleRate: Int = DEFAULT_SAMPLE_RATE): ByteArray {
             val out = ByteArray((length + 1) / 2 + 4)
             var predictor = 0
             var stepIndex = 0
-            // Header: 2 bytes sample count
+            // Header: bytes 0..1 sample count, byte 2 sampleRate / 100
             out[0] = (length and 0xFF).toByte()
             out[1] = ((length shr 8) and 0xFF).toByte()
-            out[2] = 0
+            out[2] = (sampleRate / 100).coerceIn(80, 240).toByte()
             out[3] = 0
 
             var outIdx = 4

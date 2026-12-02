@@ -7,7 +7,8 @@ interface KitchenNetworkAdapter {
         onClientConnected: (clientUid: String) -> Unit,
         onClientDisconnected: (clientUid: String) -> Unit,
         onPacketReceived: (senderUid: String, packetJson: String, isReliable: Boolean) -> Unit,
-        onDiagnosticsUpdated: (diagnostics: ConnectionDiagnostics) -> Unit
+        onDiagnosticsUpdated: (diagnostics: ConnectionDiagnostics) -> Unit,
+        onVoicePacketReceived: ((senderUid: String, packetJson: String) -> Unit)? = null
     )
 
     fun connectClient(
@@ -17,7 +18,8 @@ interface KitchenNetworkAdapter {
         onConnected: () -> Unit,
         onDisconnected: (reason: String) -> Unit,
         onPacketReceived: (senderUid: String, packetJson: String, isReliable: Boolean) -> Unit,
-        onDiagnosticsUpdated: (diagnostics: ConnectionDiagnostics) -> Unit
+        onDiagnosticsUpdated: (diagnostics: ConnectionDiagnostics) -> Unit,
+        onVoicePacketReceived: ((senderUid: String, packetJson: String) -> Unit)? = null
     )
 
     fun sendUnreliableToHost(packetJson: String)

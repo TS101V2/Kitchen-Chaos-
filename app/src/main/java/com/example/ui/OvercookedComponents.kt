@@ -812,14 +812,16 @@ fun MultiplayerDiagnosticsDialog(
     onDismiss: () -> Unit
 ) {
     val verdictColor = when {
-        diagnostics.isRelayDetected -> com.example.ui.theme.FlameTerracotta
-        diagnostics.isDirectConnected -> com.example.ui.theme.BasilGreen
+        !diagnostics.isActiveLink && !diagnostics.lastError.isNullOrBlank() -> com.example.ui.theme.FlameTerracotta
+        diagnostics.isRelayed -> com.example.ui.theme.SaffronGold
+        diagnostics.isActiveLink -> com.example.ui.theme.BasilGreen
         else -> com.example.ui.theme.SaffronGold
     }
     val verdictText = when {
-        diagnostics.isRelayDetected -> "TURN Relay Detected (Direct-Only Policy)"
-        diagnostics.isDirectConnected -> "Direct P2P Connected (${diagnostics.rttMs} ms)"
-        else -> "Direct P2P: ${diagnostics.iceState}"
+        !diagnostics.isActiveLink && !diagnostics.lastError.isNullOrBlank() -> "Connection Failed"
+        diagnostics.isRelayed -> "TURN Relay Connected (${diagnostics.rttMs} ms)"
+        diagnostics.isActiveLink -> "Direct P2P Connected (${diagnostics.rttMs} ms)"
+        else -> "${diagnostics.connectionPathType.ifBlank { "WebRTC" }}: ${diagnostics.iceState}"
     }
     val maskedUid = if (diagnostics.localUid.length > 10) {
         "${diagnostics.localUid.take(5)}…${diagnostics.localUid.takeLast(4)}"
@@ -836,7 +838,7 @@ fun MultiplayerDiagnosticsDialog(
     ) {
         OvercookedPanel(
             modifier = Modifier
-                .widthIn(max = 540.dp)
+                .widthIn(max = 560.dp)
                 .fillMaxWidth()
         ) {
             Column(
@@ -857,7 +859,7 @@ fun MultiplayerDiagnosticsDialog(
                         color = EspressoInk
                     )
                     Surface(
-                        color = verdictColor.copy(alpha = 0.16f),
+                        color = verdictColor.copy(alpha = 0.18f),
                         shape = RoundedCornerShape(8.dp),
                         border = BorderStroke(1.2.dp, verdictColor)
                     ) {
@@ -865,7 +867,7 @@ fun MultiplayerDiagnosticsDialog(
                             text = diagnostics.role.ifBlank { "NONE" },
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.ExtraBold,
-                            color = verdictColor,
+                            color = if (verdictColor == SaffronGold) EspressoInk else verdictColor,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                         )
                     }
@@ -883,22 +885,32 @@ fun MultiplayerDiagnosticsDialog(
                     ) {
                         Text(verdictText, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.ExtraBold, color = EspressoInk)
                         Text(
-                            text = "Room: ${diagnostics.roomCode.ifBlank { "-" }}  •  UID: $maskedUid",
+                            text = "Role: ${diagnostics.mode}  •  Room: ${diagnostics.roomCode.ifBlank { "-" }}  •  UID: $maskedUid",
                             style = MaterialTheme.typography.labelSmall,
                             color = com.example.ui.theme.CocoaMuted
                         )
                         Text(
-                            text = "ICE: ${diagnostics.iceState}  •  Gathering: ${diagnostics.iceGatheringState}",
+                            text = "ICE: ${diagnostics.iceState}  •  Gathering: ${diagnostics.iceGatheringState}  •  Uptime: ${diagnostics.connectionDurationSec}s",
                             style = MaterialTheme.typography.labelSmall,
                             color = EspressoInk
                         )
                         Text(
-                            text = "Path: ${diagnostics.localCandidateType} -> ${diagnostics.remoteCandidateType}  •  RTT: ${diagnostics.rttMs} ms",
+                            text = "Path: ${diagnostics.connectionPathType} (${diagnostics.localCandidateType} -> ${diagnostics.remoteCandidateType})",
                             style = MaterialTheme.typography.labelSmall,
                             color = EspressoInk
                         )
                         Text(
-                            text = "Channels: ${diagnostics.dataChannelStates}",
+                            text = "Relay: ${diagnostics.relayStatus}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = EspressoInk
+                        )
+                        Text(
+                            text = "RTT: ${diagnostics.rttMs} ms  •  Packet Loss: ${"%.1f".format(diagnostics.packetLossPct)}%  •  Peers: ${diagnostics.connectedClients}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = EspressoInk
+                        )
+                        Text(
+                            text = "Rate TX/RX: ${"%.1f".format(diagnostics.sendRateKBps)} / ${"%.1f".format(diagnostics.recvRateKBps)} KB/s  •  Channels: ${diagnostics.dataChannelStates}",
                             style = MaterialTheme.typography.labelSmall,
                             color = EspressoInk
                         )
@@ -908,7 +920,7 @@ fun MultiplayerDiagnosticsDialog(
                             color = EspressoInk
                         )
                         Text(
-                            text = "Last Snapshot Tick: ${diagnostics.lastSnapshotTick}  •  Peers: ${diagnostics.hostPeerSummary.ifBlank { "-" }}",
+                            text = "Last Snapshot Tick: ${diagnostics.lastSnapshotTick}  •  Peer Links: ${diagnostics.hostPeerSummary.ifBlank { "-" }}",
                             style = MaterialTheme.typography.labelSmall,
                             color = EspressoInk
                         )
@@ -928,8 +940,9 @@ fun MultiplayerDiagnosticsDialog(
                         }
                         if (!diagnostics.lastError.isNullOrBlank()) {
                             Text(
-                                text = "Last notice: ${diagnostics.lastError}",
+                                text = "Notice: ${diagnostics.lastError}",
                                 style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
                                 color = com.example.ui.theme.FlameTerracotta
                             )
                         }
@@ -941,7 +954,7 @@ fun MultiplayerDiagnosticsDialog(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     OvercookedTactileButton(
-                        text = "Retry Direct P2P",
+                        text = "Reconnect (ICE Restart)",
                         color = FlameTerracotta,
                         height = 48.dp,
                         tag = "diag_retry_p2p_button",
@@ -953,7 +966,7 @@ fun MultiplayerDiagnosticsDialog(
                         color = com.example.ui.theme.BasilGreen,
                         height = 48.dp,
                         tag = "diag_close_button",
-                        modifier = Modifier.weight(0.75f),
+                        modifier = Modifier.weight(0.7f),
                         onClick = onDismiss
                     )
                 }

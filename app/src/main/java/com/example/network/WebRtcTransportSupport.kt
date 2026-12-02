@@ -5,7 +5,9 @@ import java.util.concurrent.ConcurrentHashMap
 /**
  * Pure-Kotlin support utilities used by AndroidWebRtcAdapter and verified directly in JVM unit tests:
  * 1. Remote ICE candidate deduplication and pre-SDP buffering per peer.
- * 2. Direct-only candidate pair verification (host/srflx/prflx vs relay).
+ * 2. Automatic Direct (host/srflx/prflx) + TURN Relay (relay) candidate pair evaluation.
+ * 3. TX/RX bandwidth rate and packet-loss tracking.
+ * 4. Actionable ICE/TURN failure diagnostics.
  */
 class RemoteIceCandidateQueue<T> {
     private val seenStrings = ConcurrentHashMap<String, MutableSet<String>>()
@@ -70,30 +72,189 @@ class RemoteIceCandidateQueue<T> {
     }
 }
 
+enum class NetworkPathKind {
+    NONE,
+    DIRECT_LAN,
+    DIRECT_STUN,
+    RELAYED_TURN
+}
+
 data class CandidatePairAssessment(
+    val isConnected: Boolean,
     val isDirect: Boolean,
+    val isRelayed: Boolean,
+    val pathKind: NetworkPathKind,
     val label: String,
     val errorReason: String? = null
 )
 
-object DirectCandidateEvaluator {
+object CandidatePairEvaluator {
     fun evaluate(localType: String, remoteType: String): CandidatePairAssessment {
-        val normLocal = localType.lowercase()
-        val normRemote = remoteType.lowercase()
-        val isDirect = normLocal != "relay" && normRemote != "relay"
-        if (!isDirect) {
-            return CandidatePairAssessment(
+        val normLocal = localType.lowercase().ifBlank { "unknown" }
+        val normRemote = remoteType.lowercase().ifBlank { "unknown" }
+        val isRelayed = normLocal == "relay" || normRemote == "relay"
+        return when {
+            isRelayed -> CandidatePairAssessment(
+                isConnected = true,
                 isDirect = false,
-                label = "RELAY VIOLATION ($normLocal/$normRemote)",
-                errorReason = "Direct-only policy rejected relayed candidate pair"
+                isRelayed = true,
+                pathKind = NetworkPathKind.RELAYED_TURN,
+                label = "Relayed via TURN ($normLocal -> $normRemote)",
+                errorReason = null
+            )
+            normLocal == "host" && normRemote == "host" -> CandidatePairAssessment(
+                isConnected = true,
+                isDirect = true,
+                isRelayed = false,
+                pathKind = NetworkPathKind.DIRECT_LAN,
+                label = "Direct LAN (host -> host)",
+                errorReason = null
+            )
+            normLocal == "srflx" || normRemote == "srflx" || normLocal == "prflx" || normRemote == "prflx" -> CandidatePairAssessment(
+                isConnected = true,
+                isDirect = true,
+                isRelayed = false,
+                pathKind = NetworkPathKind.DIRECT_STUN,
+                label = "Direct NAT ($normLocal -> $normRemote)",
+                errorReason = null
+            )
+            else -> CandidatePairAssessment(
+                isConnected = true,
+                isDirect = true,
+                isRelayed = false,
+                pathKind = NetworkPathKind.DIRECT_STUN,
+                label = "Direct ($normLocal -> $normRemote)",
+                errorReason = null
             )
         }
-        val label = when {
-            normLocal == "host" && normRemote == "host" -> "Direct LAN (host)"
-            normLocal == "srflx" || normRemote == "srflx" -> "Direct STUN (srflx)"
-            normLocal == "prflx" || normRemote == "prflx" -> "Direct Hole-Punch (prflx)"
-            else -> "Direct ($normLocal/$normRemote)"
+    }
+}
+
+data class TelemetryRatesSnapshot(
+    val sendRateKBps: Float,
+    val recvRateKBps: Float,
+    val packetLossPct: Float
+)
+
+/**
+ * Computes smoothed TX/RX transfer rates (KB/s) and packet-loss percentage
+ * from Ping/Pong sequence acknowledgements and WebRTC transport/RTP counters.
+ */
+class BandwidthAndLossTracker {
+    private val lock = Any()
+    private var prevSampleMs = 0L
+    private var prevBytesSent = 0L
+    private var prevBytesRecv = 0L
+    private var sendRateKBps = 0f
+    private var recvRateKBps = 0f
+
+    private val outstandingPings = linkedMapOf<Long, Long>() // seq -> sentAtMs
+    private var totalPingsEvaluated = 0L
+    private var lostPings = 0L
+    private var lastRtpLossPct = 0f
+
+    fun recordPingSent(seq: Long, nowMs: Long = System.currentTimeMillis()) {
+        synchronized(lock) {
+            outstandingPings[seq] = nowMs
+            if (outstandingPings.size > 64) {
+                val oldest = outstandingPings.keys.firstOrNull()
+                if (oldest != null) outstandingPings.remove(oldest)
+            }
         }
-        return CandidatePairAssessment(isDirect = true, label = label)
+    }
+
+    fun recordPongReceived(seq: Long, clientTs: Long, nowMs: Long = System.currentTimeMillis()): Long {
+        synchronized(lock) {
+            outstandingPings.remove(seq)
+            totalPingsEvaluated++
+            return (nowMs - clientTs).coerceAtLeast(1L)
+        }
+    }
+
+    fun updateSample(
+        bytesSent: Long,
+        bytesRecv: Long,
+        rtpPacketsTotal: Long = 0L,
+        rtpPacketsLost: Long = 0L,
+        nowMs: Long = System.currentTimeMillis()
+    ): TelemetryRatesSnapshot {
+        synchronized(lock) {
+            // Expire unanswered pings older than 3000ms as lost probes
+            val it = outstandingPings.entries.iterator()
+            while (it.hasNext()) {
+                val (_, sentAt) = it.next()
+                if (nowMs - sentAt > 3000L) {
+                    it.remove()
+                    totalPingsEvaluated++
+                    lostPings++
+                }
+            }
+
+            if (prevSampleMs > 0L && nowMs > prevSampleMs) {
+                val dtSec = ((nowMs - prevSampleMs) / 1000.0).coerceAtLeast(0.1)
+                val txDelta = (bytesSent - prevBytesSent).coerceAtLeast(0L)
+                val rxDelta = (bytesRecv - prevBytesRecv).coerceAtLeast(0L)
+                sendRateKBps = (txDelta / 1024.0 / dtSec).toFloat()
+                recvRateKBps = (rxDelta / 1024.0 / dtSec).toFloat()
+            }
+            prevSampleMs = nowMs
+            prevBytesSent = bytesSent
+            prevBytesRecv = bytesRecv
+
+            if (rtpPacketsTotal > 0L && rtpPacketsLost >= 0L) {
+                lastRtpLossPct = ((rtpPacketsLost.toDouble() / rtpPacketsTotal.toDouble()) * 100.0)
+                    .toFloat().coerceIn(0f, 100f)
+            }
+
+            val pingLossPct = if (totalPingsEvaluated > 0L) {
+                ((lostPings.toDouble() / totalPingsEvaluated.toDouble()) * 100.0).toFloat().coerceIn(0f, 100f)
+            } else {
+                0f
+            }
+
+            val effectiveLoss = if (rtpPacketsTotal > 0L) {
+                maxOf(lastRtpLossPct, pingLossPct)
+            } else {
+                pingLossPct
+            }
+
+            return TelemetryRatesSnapshot(
+                sendRateKBps = sendRateKBps,
+                recvRateKBps = recvRateKBps,
+                packetLossPct = effectiveLoss
+            )
+        }
+    }
+
+    fun reset() {
+        synchronized(lock) {
+            prevSampleMs = 0L
+            prevBytesSent = 0L
+            prevBytesRecv = 0L
+            sendRateKBps = 0f
+            recvRateKBps = 0f
+            outstandingPings.clear()
+            totalPingsEvaluated = 0L
+            lostPings = 0L
+            lastRtpLossPct = 0f
+        }
+    }
+}
+
+object IceFailureDiagnostics {
+    fun formatSignalingTimeout(turnConfigured: Boolean): String {
+        return if (turnConfigured) {
+            "Host did not respond to signaling offer within 15s. The host may have closed the room or lost internet."
+        } else {
+            "Host did not respond to signaling offer within 15s, and no TURN relay is configured."
+        }
+    }
+
+    fun formatIceFailed(peerLabel: String, turnConfigured: Boolean, turnSummary: String): String {
+        return if (!turnConfigured) {
+            "P2P connection failed with $peerLabel: direct NAT traversal blocked (symmetric NAT/CGNAT) and no TURN relay is configured. Set TURN_SERVER_URLS in Secrets."
+        } else {
+            "Connection failed with $peerLabel across both direct STUN and TURN relay ($turnSummary). Check internet connection or TURN credentials."
+        }
     }
 }
