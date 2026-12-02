@@ -25,6 +25,8 @@ jobs:
       RELEASE_SECRETS_SET: ${{ secrets.KEYSTORE_BASE64 != '' }}
       # Becomes "true" if you add a GEMINI_API_KEY repository secret (optional)
       AI_KEY_SET: ${{ secrets.GEMINI_API_KEY != '' }}
+      # Becomes "true" once you add the GOOGLE_SERVICES_JSON_BASE64 repository secret
+      GOOGLE_SERVICES_SET: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 != '' }}
     steps:
       - name: Check out code
         uses: actions/checkout@v4
@@ -54,6 +56,33 @@ jobs:
             -keyalg RSA -keysize 2048 -validity 10000 \
             -storepass android -keypass android \
             -dname "CN=Android Debug,O=Android,C=US"
+
+      # AuthManager.kt reads R.string.default_web_client_id, which the google-services
+      # plugin normally generates from google-services.json. That file is not committed,
+      # so provide it via the GOOGLE_SERVICES_JSON_BASE64 secret...
+      - name: Decode google-services.json
+        if: ${{ env.GOOGLE_SERVICES_SET == 'true' }}
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > app/google-services.json
+
+      # ...or fall back to a placeholder so compilation succeeds without it.
+      # With the placeholder, Google Sign-In fails at runtime with a caught auth
+      # error (the app code handles that gracefully) instead of breaking the build.
+      - name: Add placeholder default_web_client_id
+        if: ${{ env.GOOGLE_SERVICES_SET != 'true' }}
+        run: |
+          if [ -f app/google-services.json ]; then
+            echo "app/google-services.json already exists, skipping placeholder"
+            exit 0
+          fi
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/ci-placeholder.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+            <string name="default_web_client_id" translatable="false">placeholder-web-client-id</string>
+          </resources>
+          EOF
 
       # The Secrets Gradle Plugin reads .env (falls back to .env.example).
       # If you store a GEMINI_API_KEY secret, provide it via .env like AI Studio does.
