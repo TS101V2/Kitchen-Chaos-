@@ -107,6 +107,8 @@ object Kitchen3DPrimitives {
         uniform vec3 uBounceColor;
         uniform float uSpecStrength;
         uniform float uMetallic;
+        uniform float uAoEnabled;
+        uniform float uLightingQuality;
         varying vec3 vNormal;
         varying vec3 vWorldPos;
         varying vec2 vTexCoord;
@@ -133,23 +135,26 @@ object Kitchen3DPrimitives {
             float hemiMix = norm.y * 0.5 + 0.5;
             vec3 hemi = mix(uBounceColor * 0.66, vec3(0.90, 0.91, 0.96), hemiMix);
 
-            float groundAO = mix(0.84, 1.0, smoothstep(-0.20, 0.42, vWorldPos.y));
-
-            vec3 viewDir = normalize(vec3(7.0, 12.2, 13.5) - vWorldPos);
-            vec3 halfDir = normalize(sunDir + viewDir);
-            float ndh = max(dot(norm, halfDir), 0.0);
-            float specCut = mix(0.76, 0.56, uMetallic);
-            float spec = smoothstep(specCut, 0.97, ndh) * (uSpecStrength + uMetallic * 0.34);
-            vec3 specColor = mix(vec3(1.0, 0.97, 0.92), mix(vec3(1.0, 0.95, 0.86), albedo, 0.55), uMetallic);
-            float rim = pow(1.0 - max(dot(norm, viewDir), 0.0), 2.6) * mix(0.18, 0.26, uMetallic);
+            float aoRaw = mix(0.84, 1.0, smoothstep(-0.20, 0.42, vWorldPos.y));
+            float groundAO = mix(1.0, aoRaw, uAoEnabled);
 
             vec3 warmKey = vec3(1.0, 0.96, 0.88) * keyLight;
             vec3 coolFill = mix(vec3(0.88, 0.92, 1.0), uBounceColor, 0.45) * fillLight;
 
             vec3 lit = albedo * (hemi * 0.76 + warmKey + coolFill + uEmissive) * groundAO
-                     + uEmissiveVec
-                     + specColor * spec
-                     + mix(vec3(1.0, 0.96, 0.90), uBounceColor, 0.45) * rim;
+                     + uEmissiveVec;
+
+            if (uLightingQuality > 0.5) {
+                vec3 viewDir = normalize(vec3(7.0, 12.2, 13.5) - vWorldPos);
+                vec3 halfDir = normalize(sunDir + viewDir);
+                float ndh = max(dot(norm, halfDir), 0.0);
+                float specCut = mix(0.76, 0.56, uMetallic);
+                float spec = smoothstep(specCut, 0.97, ndh) * (uSpecStrength + uMetallic * 0.34);
+                vec3 specColor = mix(vec3(1.0, 0.97, 0.92), mix(vec3(1.0, 0.95, 0.86), albedo, 0.55), uMetallic);
+                float rim = pow(1.0 - max(dot(norm, viewDir), 0.0), 2.6) * mix(0.18, 0.26, uMetallic);
+                lit += specColor * spec + mix(vec3(1.0, 0.96, 0.90), uBounceColor, 0.45) * rim;
+            }
+
             gl_FragColor = vec4(clamp(lit, 0.0, 1.0), alpha);
         }
     """

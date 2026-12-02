@@ -14,15 +14,42 @@ import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 
+import com.example.data.ResolvedRenderProfile
+
 data class GlbPartStyle(
-    val tintR: Float = 1f,
-    val tintG: Float = 1f,
-    val tintB: Float = 1f,
-    val tintA: Float = 1f,
-    val recolorMix: Float = 0f,
-    val emissiveBoost: Float = 0f,
-    val outlineWidth: Float = -1f // < 0 inherits model-level outlineWidth
-)
+    var tintR: Float = 1f,
+    var tintG: Float = 1f,
+    var tintB: Float = 1f,
+    var tintA: Float = 1f,
+    var recolorMix: Float = 0f,
+    var emissiveBoost: Float = 0f,
+    var outlineWidth: Float = -1f // < 0 inherits model-level outlineWidth
+) {
+    fun reset(): GlbPartStyle {
+        tintR = 1f; tintG = 1f; tintB = 1f; tintA = 1f
+        recolorMix = 0f; emissiveBoost = 0f; outlineWidth = -1f
+        return this
+    }
+
+    fun set(
+        tintR: Float = 1f,
+        tintG: Float = 1f,
+        tintB: Float = 1f,
+        tintA: Float = 1f,
+        recolorMix: Float = 0f,
+        emissiveBoost: Float = 0f,
+        outlineWidth: Float = -1f
+    ): GlbPartStyle {
+        this.tintR = tintR
+        this.tintG = tintG
+        this.tintB = tintB
+        this.tintA = tintA
+        this.recolorMix = recolorMix
+        this.emissiveBoost = emissiveBoost
+        this.outlineWidth = outlineWidth
+        return this
+    }
+}
 
 /**
  * Shared OpenGL ES 2.0 studio shader pipeline, outline pass, textured GLB model renderer,
@@ -50,6 +77,82 @@ class StudioGlContext {
     private var bounceColorHandle = 0
     private var specStrengthHandle = 0
     private var metallicHandle = 0
+    private var aoEnabledHandle = 0
+    private var lightingQualityHandle = 0
+
+    @Volatile
+    var renderProfile: ResolvedRenderProfile = ResolvedRenderProfile(
+        fpsLimit = 60,
+        resolutionScale = 1.0f,
+        shadowQuality = 2,
+        ambientOcclusion = true,
+        outlinesEnabled = true,
+        lightingQuality = 1,
+        textureDetail = 2,
+        particleQuality = 2
+    )
+        private set
+
+    private var appliedAoFlag: Float = -1f
+    private var appliedLightingQuality: Float = -1f
+
+    // Reusable scratch state for zero-allocation GLB chef drawing
+    private val chefStyleScratch = GlbPartStyle()
+    private var curChefSkin: ChefSkin = ChefSkin.CLASSIC_TOQUE
+    private var curChefBlinking: Boolean = false
+    private var curChefArmRaiseDeg: Float = 0f
+    private var curChefWalkWobble: Float = 0f
+    private var curChefApronR: Float = 1f
+    private var curChefApronG: Float = 1f
+    private var curChefApronB: Float = 1f
+    private var curChefIsClassicApron: Boolean = true
+
+    private val chefPartFilter: (GlbGpuPart) -> Boolean = { part ->
+        when (part.name) {
+            "ChefToque" -> curChefSkin == ChefSkin.CLASSIC_TOQUE
+            "ChefEyeGlint" -> !curChefBlinking
+            else -> true
+        }
+    }
+
+    private val chefPartTransform: (GlbGpuPart, FloatArray) -> Unit = { part, mat ->
+        when (part.name) {
+            "ChefArms", "ChefHands" -> {
+                Matrix.translateM(mat, 0, 0f, 0.50f, 0f)
+                Matrix.rotateM(mat, 0, curChefArmRaiseDeg, 1f, 0f, 0f)
+                Matrix.translateM(mat, 0, 0f, -0.50f, 0f)
+            }
+            "ChefEyes" -> if (curChefBlinking) {
+                Matrix.translateM(mat, 0, 0f, 0.825f, 0f)
+                Matrix.scaleM(mat, 0, 1f, 0.16f, 1f)
+                Matrix.translateM(mat, 0, 0f, -0.825f, 0f)
+            }
+            else -> if (curChefWalkWobble != 0f && part.name != "ChefHairAndBoots") {
+                Matrix.rotateM(mat, 0, curChefWalkWobble, 0f, 0f, 1f)
+            }
+        }
+    }
+
+    private val chefMaterialOverride: (GlbGpuPart, GlbGpuMaterial) -> GlbPartStyle? = { part, _ ->
+        when (part.name) {
+            "ChefApronScarf" -> chefStyleScratch.set(
+                tintR = curChefApronR,
+                tintG = curChefApronG,
+                tintB = curChefApronB,
+                recolorMix = 0.92f
+            )
+            "ChefCoat", "ChefArms" -> if (!curChefIsClassicApron) {
+                chefStyleScratch.set(
+                    tintR = (0.76f + curChefApronR * 0.24f),
+                    tintG = (0.76f + curChefApronG * 0.24f),
+                    tintB = (0.76f + curChefApronB * 0.24f),
+                    recolorMix = 0.30f
+                )
+            } else null
+            "ChefEyes", "ChefEyeGlint" -> chefStyleScratch.set(outlineWidth = 0f)
+            else -> null
+        }
+    }
 
     private var outlineProgram = 0
     private var outVpHandle = 0
@@ -84,6 +187,7 @@ class StudioGlContext {
         meshes = MeshBundle()
         fallbackWhiteTex = createWhiteFallbackTexture()
         glbModels.loadAll(assetManager)
+        glbModels.applyTextureDetail(renderProfile.textureDetail)
 
         val vShader = compileShader(GLES20.GL_VERTEX_SHADER, Kitchen3DPrimitives.VERTEX_SHADER)
         val fShader = compileShader(GLES20.GL_FRAGMENT_SHADER, Kitchen3DPrimitives.FRAGMENT_SHADER)
@@ -107,6 +211,8 @@ class StudioGlContext {
         bounceColorHandle = GLES20.glGetUniformLocation(program, "uBounceColor")
         specStrengthHandle = GLES20.glGetUniformLocation(program, "uSpecStrength")
         metallicHandle = GLES20.glGetUniformLocation(program, "uMetallic")
+        aoEnabledHandle = GLES20.glGetUniformLocation(program, "uAoEnabled")
+        lightingQualityHandle = GLES20.glGetUniformLocation(program, "uLightingQuality")
 
         val ovShader = compileShader(GLES20.GL_VERTEX_SHADER, Kitchen3DPrimitives.OUTLINE_VERTEX_SHADER)
         val ofShader = compileShader(GLES20.GL_FRAGMENT_SHADER, Kitchen3DPrimitives.OUTLINE_FRAGMENT_SHADER)
@@ -123,6 +229,13 @@ class StudioGlContext {
         outNormHandle = GLES20.glGetAttribLocation(outlineProgram, "aNormal")
 
         activeProgram = -1
+        appliedAoFlag = -1f
+        appliedLightingQuality = -1f
+    }
+
+    fun updateRenderProfile(profile: ResolvedRenderProfile) {
+        renderProfile = profile
+        glbModels.applyTextureDetail(profile.textureDetail)
     }
 
     private fun createWhiteFallbackTexture(): Int {
@@ -165,6 +278,16 @@ class StudioGlContext {
         if (currentCullMode != cullFace) {
             GLES20.glCullFace(cullFace)
             currentCullMode = cullFace
+        }
+        val aoFlag = if (renderProfile.ambientOcclusion) 1.0f else 0.0f
+        if (aoFlag != appliedAoFlag && aoEnabledHandle >= 0) {
+            GLES20.glUniform1f(aoEnabledHandle, aoFlag)
+            appliedAoFlag = aoFlag
+        }
+        val lightQ = renderProfile.lightingQuality.toFloat()
+        if (lightQ != appliedLightingQuality && lightingQualityHandle >= 0) {
+            GLES20.glUniform1f(lightingQualityHandle, lightQ)
+            appliedLightingQuality = lightQ
         }
     }
 
@@ -215,7 +338,7 @@ class StudioGlContext {
         Matrix.scaleM(modelMatrix, 0, sx, sy, sz)
         Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
 
-        if (a >= 0.95f && outlineWidth > 0f) {
+        if (renderProfile.outlinesEnabled && a >= 0.95f && outlineWidth > 0f) {
             useOutlineProgram()
             GLES20.glUniformMatrix4fv(outVpHandle, 1, false, vpMatrix, 0)
             GLES20.glUniformMatrix4fv(outModelHandle, 1, false, modelMatrix, 0)
@@ -288,7 +411,7 @@ class StudioGlContext {
 
             val tintA = (style?.tintA ?: 1f) * mat.baseColor[3]
             val partOutline = style?.outlineWidth?.takeIf { it >= 0f } ?: outlineWidth
-            if (tintA >= 0.95f && partOutline > 0f) {
+            if (renderProfile.outlinesEnabled && tintA >= 0.95f && partOutline > 0f) {
                 useOutlineProgram()
                 GLES20.glUniformMatrix4fv(outVpHandle, 1, false, vpMatrix, 0)
                 GLES20.glUniformMatrix4fv(outModelHandle, 1, false, partModelMatrix, 0)
@@ -371,12 +494,14 @@ class StudioGlContext {
         val sideZ = -sin(yawRad)
 
         if (drawGroundRing) {
-            drawMesh(meshes.cylinder, cx + 0.04f, baseY + 0.018f, cz + 0.05f, 0.80f, 0.02f, 0.80f, 0f, 0.06f, 0.05f, 0.05f, 0.34f, 0f, 0f)
+            if (renderProfile.shadowQuality > 0) {
+                drawMesh(meshes.cylinder, cx + 0.04f, baseY + 0.018f, cz + 0.05f, 0.80f, 0.02f, 0.80f, 0f, 0.06f, 0.05f, 0.05f, 0.34f, 0f, 0f)
+            }
             val ringR = if (isActive) 1.0f else ar
             val ringG = if (isActive) 0.86f else ag
             val ringB = if (isActive) 0.20f else ab
             val pulse = if (isActive) 0.94f + 0.08f * sin(animTime * 6f) else 0.84f
-            if (isActive) {
+            if (isActive && renderProfile.shadowQuality >= 2) {
                 drawMesh(meshes.cylinder, cx, baseY + 0.015f, cz, 1.04f, 0.01f, 1.04f, 0f, 1.0f, 0.88f, 0.32f, 0.20f, 0.55f, 0f)
             }
             drawMesh(meshes.ring, cx, baseY + 0.04f, cz, pulse, 0.02f, pulse, animTime * 38f, ringR, ringG, ringB, 0.96f, 0.60f)
@@ -397,6 +522,15 @@ class StudioGlContext {
                 else -> sin(walkCycle) * 14f
             }
 
+            curChefSkin = skin
+            curChefBlinking = isBlinking
+            curChefArmRaiseDeg = armRaiseDeg
+            curChefWalkWobble = walkWobble
+            curChefApronR = ar
+            curChefApronG = ag
+            curChefApronB = ab
+            curChefIsClassicApron = (outfit == ChefOutfit.CLASSIC_APRON)
+
             drawGlbModel(
                 model = glbChef,
                 tx = cx,
@@ -409,50 +543,9 @@ class StudioGlContext {
                 rotXDeg = if (dashing) 8f else 0f,
                 emissiveBoost = 0.07f,
                 outlineWidth = 0.011f,
-                partFilter = { part ->
-                    when (part.name) {
-                        "ChefToque" -> skin == ChefSkin.CLASSIC_TOQUE
-                        "ChefEyeGlint" -> !isBlinking
-                        else -> true
-                    }
-                },
-                partTransformModifier = { part, mat ->
-                    when (part.name) {
-                        "ChefArms", "ChefHands" -> {
-                            Matrix.translateM(mat, 0, 0f, 0.50f, 0f)
-                            Matrix.rotateM(mat, 0, armRaiseDeg, 1f, 0f, 0f)
-                            Matrix.translateM(mat, 0, 0f, -0.50f, 0f)
-                        }
-                        "ChefEyes" -> if (isBlinking) {
-                            Matrix.translateM(mat, 0, 0f, 0.825f, 0f)
-                            Matrix.scaleM(mat, 0, 1f, 0.16f, 1f)
-                            Matrix.translateM(mat, 0, 0f, -0.825f, 0f)
-                        }
-                        else -> if (walkWobble != 0f && part.name != "ChefHairAndBoots") {
-                            Matrix.rotateM(mat, 0, walkWobble, 0f, 0f, 1f)
-                        }
-                    }
-                },
-                materialOverride = { part, _ ->
-                    when (part.name) {
-                        "ChefApronScarf" -> GlbPartStyle(
-                            tintR = ar,
-                            tintG = ag,
-                            tintB = ab,
-                            recolorMix = 0.92f
-                        )
-                        "ChefCoat", "ChefArms" -> if (outfit != ChefOutfit.CLASSIC_APRON) {
-                            GlbPartStyle(
-                                tintR = (0.76f + ar * 0.24f),
-                                tintG = (0.76f + ag * 0.24f),
-                                tintB = (0.76f + ab * 0.24f),
-                                recolorMix = 0.30f
-                            )
-                        } else null
-                        "ChefEyes", "ChefEyeGlint" -> GlbPartStyle(outlineWidth = 0f)
-                        else -> null
-                    }
-                }
+                partFilter = chefPartFilter,
+                partTransformModifier = chefPartTransform,
+                materialOverride = chefMaterialOverride
             )
 
             val chopMotion = if (chopping) abs(sin(animTime * 22f)) * 0.22f else 0f

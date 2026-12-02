@@ -24,6 +24,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.data.DeviceCapabilityDetector
 import com.example.data.KitchenRepository
 import com.example.data.LocalOfflineStore
 import com.example.data.SettingsPreferences
@@ -124,7 +125,8 @@ fun AppContent() {
                             repository = repo,
                             currentUserId = uid,
                             initialDisplayName = displayName,
-                            settingsPreferences = SettingsPreferences(app)
+                            settingsPreferences = SettingsPreferences(app),
+                            deviceProfile = DeviceCapabilityDetector.detect(app)
                         )
                     }
                 }

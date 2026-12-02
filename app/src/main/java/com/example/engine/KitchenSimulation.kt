@@ -140,6 +140,7 @@ class KitchenSimulation(
 
     @Volatile var cameraShakeEnabled: Boolean = true
     @Volatile var autoAssistEnabled: Boolean = false
+    @Volatile var particleQuality: Int = 2
 
     var bridgeOpen: Boolean = true
     var bridgeCycleTimer: Float = 0f
@@ -158,10 +159,48 @@ class KitchenSimulation(
     private var tipFlashTimer: Float = 0f
     private val pendingDirtyPlateTimers = mutableListOf<Float>()
     private val processedClientSeqs = mutableMapOf<String, Long>()
+    private val particlePool = ArrayDeque<Particle3D>(MAX_PARTICLES)
+    private val movedConveyorKeys = mutableSetOf<Int>()
     private var chopPulseAccum = 0f
     private var particleSpawnAccum = 0f
     private var trailSpawnAccum = 0f
     private val fireDirs = arrayOf(intArrayOf(1, 0), intArrayOf(-1, 0), intArrayOf(0, 1), intArrayOf(0, -1))
+
+    private fun effectiveMaxParticles(): Int = when (particleQuality) {
+        0 -> 24
+        1 -> 54
+        else -> MAX_PARTICLES
+    }
+
+    private fun addPooledParticle(
+        x: Float, y: Float, z: Float,
+        vx: Float, vy: Float, vz: Float,
+        r: Float, g: Float, b: Float,
+        size: Float, life: Float, maxLife: Float,
+        shape: ParticleShape = ParticleShape.SPHERE,
+        spin: Float = 0f
+    ) {
+        if (particles.size >= effectiveMaxParticles()) return
+        val p = particlePool.removeLastOrNull()
+        if (p != null) {
+            p.x = x; p.y = y; p.z = z
+            p.vx = vx; p.vy = vy; p.vz = vz
+            p.r = r; p.g = g; p.b = b
+            p.size = size; p.life = life; p.maxLife = maxLife
+            p.shape = shape; p.spin = spin
+            particles.add(p)
+        } else {
+            particles.add(
+                Particle3D(
+                    x = x, y = y, z = z,
+                    vx = vx, vy = vy, vz = vz,
+                    r = r, g = g, b = b,
+                    size = size, life = life, maxLife = maxLife,
+                    shape = shape, spin = spin
+                )
+            )
+        }
+    }
 
     private fun buildStationCell(x: Int, z: Int): StationCell {
         val ch = level.gridRows.getOrNull(z)?.getOrNull(x) ?: '#'
@@ -491,9 +530,9 @@ class KitchenSimulation(
 
         // Equipped cosmetic particle trail when dashing or running fast
         val curSpeed = hypot(moveX, moveZ)
-        if (curSpeed > 3.6f || chef.dashing) {
+        if ((curSpeed > 3.6f && particleQuality > 0) || chef.dashing) {
             trailSpawnAccum += dt
-            val interval = if (chef.dashing) 0.035f else 0.12f
+            val interval = if (chef.dashing) (if (particleQuality == 0) 0.08f else 0.035f) else 0.12f
             if (trailSpawnAccum >= interval) {
                 trailSpawnAccum = 0f
                 val shape = when {
@@ -501,26 +540,22 @@ class KitchenSimulation(
                     chef.trail == ChefTrail.STARLIGHT || chef.trail == ChefTrail.EMBERS || chef.trail == ChefTrail.GOLDEN_CONFETTI -> ParticleShape.SPARK
                     else -> ParticleShape.SPHERE
                 }
-                if (particles.size < MAX_PARTICLES) {
-                    particles.add(
-                        Particle3D(
-                            x = chef.x + (Random.nextFloat() - 0.5f) * 0.25f,
-                            y = 0.14f,
-                            z = chef.z + (Random.nextFloat() - 0.5f) * 0.25f,
-                            vx = -moveX * 0.12f + (Random.nextFloat() - 0.5f) * 0.4f,
-                            vy = 0.45f + Random.nextFloat() * 0.4f,
-                            vz = -moveZ * 0.12f + (Random.nextFloat() - 0.5f) * 0.4f,
-                            r = if (onIce) 0.72f else chef.trail.r,
-                            g = if (onIce) 0.94f else chef.trail.g,
-                            b = if (onIce) 1.0f else chef.trail.b,
-                            size = if (chef.dashing) 0.15f else 0.11f,
-                            life = 0.42f,
-                            maxLife = 0.42f,
-                            shape = shape,
-                            spin = Random.nextFloat() * 180f
-                        )
-                    )
-                }
+                addPooledParticle(
+                    x = chef.x + (Random.nextFloat() - 0.5f) * 0.25f,
+                    y = 0.14f,
+                    z = chef.z + (Random.nextFloat() - 0.5f) * 0.25f,
+                    vx = -moveX * 0.12f + (Random.nextFloat() - 0.5f) * 0.4f,
+                    vy = 0.45f + Random.nextFloat() * 0.4f,
+                    vz = -moveZ * 0.12f + (Random.nextFloat() - 0.5f) * 0.4f,
+                    r = if (onIce) 0.72f else chef.trail.r,
+                    g = if (onIce) 0.94f else chef.trail.g,
+                    b = if (onIce) 1.0f else chef.trail.b,
+                    size = if (chef.dashing) 0.15f else 0.11f,
+                    life = 0.42f,
+                    maxLife = 0.42f,
+                    shape = shape,
+                    spin = Random.nextFloat() * 180f
+                )
             }
         }
 
@@ -796,7 +831,12 @@ class KitchenSimulation(
 
         // 6. Active Stations: Cooking, Burning, Fires, Conveyor Belts (cached list, no full grid scan!)
         particleSpawnAccum += dt
-        val shouldSpawnAmbient = particleSpawnAccum >= 0.16f
+        val ambientInterval = when (particleQuality) {
+            0 -> 0.36f
+            1 -> 0.24f
+            else -> 0.16f
+        }
+        val shouldSpawnAmbient = particleSpawnAccum >= ambientInterval
         if (shouldSpawnAmbient) particleSpawnAccum = 0f
 
         for (cell in activeStations) {
@@ -826,22 +866,20 @@ class KitchenSimulation(
                     }
                 }
             }
-            if (spawnParticles && particles.size < MAX_PARTICLES) {
-                particles.add(
-                    Particle3D(
-                        x = cell.x + 0.5f + (Random.nextFloat() - 0.5f) * 0.3f,
-                        y = 0.85f,
-                        z = cell.z + 0.5f + (Random.nextFloat() - 0.5f) * 0.3f,
-                        vx = (Random.nextFloat() - 0.5f) * 0.3f,
-                        vy = 1.3f + Random.nextFloat() * 0.7f,
-                        vz = (Random.nextFloat() - 0.5f) * 0.3f,
-                        r = 1.0f,
-                        g = 0.35f + Random.nextFloat() * 0.35f,
-                        b = 0.08f,
-                        size = 0.22f,
-                        life = 0.7f,
-                        maxLife = 0.7f
-                    )
+            if (spawnParticles) {
+                addPooledParticle(
+                    x = cell.x + 0.5f + (Random.nextFloat() - 0.5f) * 0.3f,
+                    y = 0.85f,
+                    z = cell.z + 0.5f + (Random.nextFloat() - 0.5f) * 0.3f,
+                    vx = (Random.nextFloat() - 0.5f) * 0.3f,
+                    vy = 1.3f + Random.nextFloat() * 0.7f,
+                    vz = (Random.nextFloat() - 0.5f) * 0.3f,
+                    r = 1.0f,
+                    g = 0.35f + Random.nextFloat() * 0.35f,
+                    b = 0.08f,
+                    size = 0.22f,
+                    life = 0.7f,
+                    maxLife = 0.7f
                 )
             }
             return
@@ -889,21 +927,19 @@ class KitchenSimulation(
             }
             cell.cookProgress = (cell.cookProgress + dt * cookSpeed).coerceAtMost(1f)
             if (spawnParticles) {
-                particles.add(
-                    Particle3D(
-                        x = cell.x + 0.5f + (Random.nextFloat() - 0.5f) * 0.2f,
-                        y = 0.92f,
-                        z = cell.z + 0.5f + (Random.nextFloat() - 0.5f) * 0.2f,
-                        vx = 0f,
-                        vy = 0.85f,
-                        vz = 0f,
-                        r = 0.95f,
-                        g = 0.95f,
-                        b = 0.98f,
-                        size = 0.15f,
-                        life = 0.8f,
-                        maxLife = 0.8f
-                    )
+                addPooledParticle(
+                    x = cell.x + 0.5f + (Random.nextFloat() - 0.5f) * 0.2f,
+                    y = 0.92f,
+                    z = cell.z + 0.5f + (Random.nextFloat() - 0.5f) * 0.2f,
+                    vx = 0f,
+                    vy = 0.85f,
+                    vz = 0f,
+                    r = 0.95f,
+                    g = 0.95f,
+                    b = 0.98f,
+                    size = 0.15f,
+                    life = 0.8f,
+                    maxLife = 0.8f
                 )
             }
             if (cell.cookProgress >= 1f) {
@@ -919,21 +955,19 @@ class KitchenSimulation(
                 sfx.playBurnAlarm()
             }
             if (cell.burnProgress > 0.65f && spawnParticles) {
-                particles.add(
-                    Particle3D(
-                        x = cell.x + 0.5f,
-                        y = 0.95f,
-                        z = cell.z + 0.5f,
-                        vx = (Random.nextFloat() - 0.5f) * 0.2f,
-                        vy = 1.0f,
-                        vz = (Random.nextFloat() - 0.5f) * 0.2f,
-                        r = 0.25f,
-                        g = 0.22f,
-                        b = 0.22f,
-                        size = 0.18f,
-                        life = 0.7f,
-                        maxLife = 0.7f
-                    )
+                addPooledParticle(
+                    x = cell.x + 0.5f,
+                    y = 0.95f,
+                    z = cell.z + 0.5f,
+                    vx = (Random.nextFloat() - 0.5f) * 0.2f,
+                    vy = 1.0f,
+                    vz = (Random.nextFloat() - 0.5f) * 0.2f,
+                    r = 0.25f,
+                    g = 0.22f,
+                    b = 0.22f,
+                    size = 0.18f,
+                    life = 0.7f,
+                    maxLife = 0.7f
                 )
             }
             if (cell.burnProgress >= 1.0f) {
@@ -973,10 +1007,10 @@ class KitchenSimulation(
     }
 
     private fun shiftConveyorItems() {
-        val moved = mutableSetOf<Int>()
+        movedConveyorKeys.clear()
         for (cell in conveyorCells) {
             val key = (cell.z shl 6) or cell.x
-            if (key in moved || cell.item == null) continue
+            if (key in movedConveyorKeys || cell.item == null) continue
             val dir = if (cell.type == StationType.CONVEYOR_RIGHT) 1 else -1
             val next = cellAt(cell.x + dir, cell.z)
             if (next != null && next.item == null &&
@@ -986,7 +1020,7 @@ class KitchenSimulation(
             ) {
                 next.item = cell.item
                 cell.item = null
-                moved.add((next.z shl 6) or next.x)
+                movedConveyorKeys.add((next.z shl 6) or next.x)
             }
         }
     }
@@ -2023,26 +2057,29 @@ class KitchenSimulation(
         count: Int,
         shape: ParticleShape = ParticleShape.SPHERE
     ) {
-        val room = (MAX_PARTICLES - particles.size).coerceAtLeast(0)
-        val actual = count.coerceAtMost(room)
+        val scaledCount = when (particleQuality) {
+            0 -> (count / 2).coerceAtLeast(1)
+            1 -> ((count * 3) / 4).coerceAtLeast(1)
+            else -> count
+        }
+        val room = (effectiveMaxParticles() - particles.size).coerceAtLeast(0)
+        val actual = scaledCount.coerceAtMost(room)
         repeat(actual) {
-            particles.add(
-                Particle3D(
-                    x = x,
-                    y = y,
-                    z = z,
-                    vx = (Random.nextFloat() - 0.5f) * 2.5f,
-                    vy = 1.2f + Random.nextFloat() * 1.8f,
-                    vz = (Random.nextFloat() - 0.5f) * 2.5f,
-                    r = r,
-                    g = g,
-                    b = b,
-                    size = if (shape == ParticleShape.CONFETTI) 0.14f else 0.16f,
-                    life = if (shape == ParticleShape.CONFETTI) 0.85f else 0.55f,
-                    maxLife = if (shape == ParticleShape.CONFETTI) 0.85f else 0.55f,
-                    shape = shape,
-                    spin = Random.nextFloat() * 360f
-                )
+            addPooledParticle(
+                x = x,
+                y = y,
+                z = z,
+                vx = (Random.nextFloat() - 0.5f) * 2.5f,
+                vy = 1.2f + Random.nextFloat() * 1.8f,
+                vz = (Random.nextFloat() - 0.5f) * 2.5f,
+                r = r,
+                g = g,
+                b = b,
+                size = if (shape == ParticleShape.CONFETTI) 0.14f else 0.16f,
+                life = if (shape == ParticleShape.CONFETTI) 0.85f else 0.55f,
+                maxLife = if (shape == ParticleShape.CONFETTI) 0.85f else 0.55f,
+                shape = shape,
+                spin = Random.nextFloat() * 360f
             )
         }
     }
@@ -2053,7 +2090,14 @@ class KitchenSimulation(
             val p = particles[idx]
             p.life -= dt
             if (p.life <= 0f) {
-                particles.removeAt(idx)
+                val lastIdx = particles.size - 1
+                if (idx != lastIdx) {
+                    particles[idx] = particles[lastIdx]
+                }
+                particles.removeAt(lastIdx)
+                if (particlePool.size < MAX_PARTICLES) {
+                    particlePool.addLast(p)
+                }
             } else {
                 p.x += p.vx * dt
                 p.y += p.vy * dt

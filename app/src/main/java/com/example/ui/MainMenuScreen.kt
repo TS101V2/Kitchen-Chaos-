@@ -72,6 +72,8 @@ fun MainMenuScreen(
     val statusMsg by viewModel.statusMessage.collectAsStateWithLifecycle()
     val bgmMuted by viewModel.bgmMuted.collectAsStateWithLifecycle()
     val settings by viewModel.settingsState.collectAsStateWithLifecycle()
+    val liveFps by viewModel.liveFps.collectAsStateWithLifecycle()
+    val liveFrameMs by viewModel.liveFrameMs.collectAsStateWithLifecycle()
     var showSettings by remember { mutableStateOf(false) }
 
     val profile = (profileUi as? UiState.Success)?.data
@@ -143,7 +145,7 @@ fun MainMenuScreen(
                                 color = Color(0xB81E1614),
                                 shape = CircleShape,
                                 border = BorderStroke(1.5.dp, Color.White.copy(alpha = 0.4f)),
-                                modifier = Modifier.size(44.dp)
+                                modifier = Modifier.size(48.dp)
                             ) {
                                 IconButton(
                                     onClick = {
@@ -164,7 +166,7 @@ fun MainMenuScreen(
                                 color = Color(0xB81E1614),
                                 shape = CircleShape,
                                 border = BorderStroke(1.5.dp, Color.White.copy(alpha = 0.4f)),
-                                modifier = Modifier.size(44.dp)
+                                modifier = Modifier.size(48.dp)
                             ) {
                                 IconButton(
                                     onClick = { viewModel.toggleBgmMute() },
@@ -182,7 +184,7 @@ fun MainMenuScreen(
                                 color = Color(0xB81E1614),
                                 shape = CircleShape,
                                 border = BorderStroke(1.5.dp, Color.White.copy(alpha = 0.4f)),
-                                modifier = Modifier.size(44.dp)
+                                modifier = Modifier.size(48.dp)
                             ) {
                                 IconButton(
                                     onClick = onSignOut,
@@ -329,7 +331,14 @@ fun MainMenuScreen(
         if (showSettings) {
             KitchenSettingsDialog(
                 settings = settings,
+                deviceProfile = viewModel.deviceProfile,
+                liveFps = liveFps,
+                liveFrameMs = liveFrameMs,
                 onUpdate = { viewModel.updateSettings(it) },
+                onApplyPreset = { viewModel.applyQualityPreset(it) },
+                onApplyRecommended = { viewModel.applyRecommendedPreset() },
+                onTestAudio = { viewModel.playAudioTestMix() },
+                onResetDefaults = { viewModel.resetSettingsToDefaults() },
                 onDismiss = {
                     viewModel.playUiClick()
                     showSettings = false

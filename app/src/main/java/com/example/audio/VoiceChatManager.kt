@@ -44,8 +44,17 @@ class VoiceChatManager {
     private val _localLevel = MutableStateFlow(0f)
     val localLevel = _localLevel.asStateFlow()
 
+    @Volatile
+    private var voiceGain: Float = 0.90f
+
     fun setSpeakerMuted(muted: Boolean) {
         _speakerMuted.value = muted
+    }
+
+    fun getVoiceVolume(): Float = voiceGain
+
+    fun setVoiceVolume(volume: Float) {
+        voiceGain = volume.coerceIn(0f, 1f)
     }
 
     @SuppressLint("MissingPermission")
@@ -153,7 +162,8 @@ class VoiceChatManager {
     }
 
     fun handleIncomingVoicePackets(localUid: String, packets: List<VoicePacket>) {
-        if (_speakerMuted.value) return
+        val gain = voiceGain
+        if (_speakerMuted.value || gain <= 0.01f) return
         val remoteSpeaking = packets.filter { it.userId != localUid && it.speaking && it.audioData.isNotBlank() }
         if (remoteSpeaking.isEmpty()) return
 
@@ -166,6 +176,11 @@ class VoiceChatManager {
                 try {
                     val bytes = Base64.decode(pkt.audioData, Base64.NO_WRAP)
                     val pcm = decodeAdpcm(bytes)
+                    if (gain < 0.99f) {
+                        for (i in pcm.indices) {
+                            pcm[i] = (pcm[i] * gain).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                        }
+                    }
                     playbackTrack?.write(pcm, 0, pcm.size)
                 } catch (_: Throwable) {
                 }

@@ -125,6 +125,7 @@ class BackgroundMusicEngine {
                 var phaseHarmony = 0.0
                 var phaseKick = 0.0
                 var noiseSeed = 0x13579BDF
+                val pcm = ShortArray(14000)
 
                 while (isActive && !muted && currentTrack != BgmTrack.SILENT) {
                     val track = currentTrack
@@ -132,7 +133,7 @@ class BackgroundMusicEngine {
                     val tempoMult = if (hurryUp && track != BgmTrack.HURRY_UP && track != BgmTrack.DANGER_FIRE) 1.22 else 1.0
                     val pitchMult = if (hurryUp && track != BgmTrack.RESULTS_DEFEAT) 2.0.pow(1.0 / 12.0) else 1.0
                     val stepSec = (60.0 / (pattern.bpm * tempoMult)) * 0.5 // eighth-note step
-                    val samples = (sampleRate * stepSec).toInt().coerceIn(700, 14000)
+                    val samples = (sampleRate * stepSec).toInt().coerceIn(700, pcm.size)
 
                     val leadMidi = pattern.melody[step % pattern.melody.size]
                     val bassMidi = pattern.bass[step % pattern.bass.size]
@@ -147,7 +148,6 @@ class BackgroundMusicEngine {
                     val isHatStep = percActive && (step % 2 == 1)
                     val bgmGain = masterVolume.coerceIn(0f, 1f).toDouble()
 
-                    val pcm = ShortArray(samples)
                     for (i in 0 until samples) {
                         val t = i.toDouble() / samples
                         val leadEnv = if (leadFreq > 0) exp(-t * 4.0) else 0.0
@@ -179,7 +179,7 @@ class BackgroundMusicEngine {
                         val total = ((leadSig + bassSig + harmSig + percSig) * bgmGain).coerceIn(-0.48, 0.48)
                         pcm[i] = (total * Short.MAX_VALUE).toInt().toShort()
                     }
-                    audioTrack.write(pcm, 0, pcm.size)
+                    audioTrack.write(pcm, 0, samples)
                     step = (step + 1) % 64
                 }
             } catch (_: Throwable) {

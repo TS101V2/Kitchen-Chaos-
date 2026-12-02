@@ -65,16 +65,25 @@ def make_stylized_texture(
 
             r, g, b = float(br), float(bg), float(bb)
             if pattern == "wood":
-                grain = math.sin(v * 42.0 + math.sin(u * 7.0) * 1.8) * 0.5 + 0.5
-                plank = 0.90 if (abs(v - 0.5) < 0.015 or v < 0.02 or v > 0.98) else 1.0
+                grain = math.sin(v * 38.0 + math.sin(u * 7.0) * 1.6) * 0.5 + 0.5
+                plank = 0.91 if (abs(v - 0.5) < 0.015 or v < 0.02 or v > 0.98) else 1.0
                 mix_t = 0.18 * grain + brush
                 r = (br * (1.0 - mix_t) + ar * mix_t) * plank
                 g = (bg * (1.0 - mix_t) + ag * mix_t) * plank
                 b = (bb * (1.0 - mix_t) + ab * mix_t) * plank
+            elif pattern == "cabinet_door":
+                # Subtle shaker frame bevel & soft vertical panel shading
+                edge_d = min(u, 1.0 - u, v, 1.0 - v)
+                stile = 1.06 if edge_d < 0.14 else (0.94 if edge_d < 0.17 else 1.0)
+                vert_ao = 1.04 - 0.12 * v
+                grain = 0.025 * math.sin(u * 26.0 + math.sin(v * 6.0))
+                r = (br * vert_ao + grain * 255.0) * stile
+                g = (bg * vert_ao + grain * 255.0) * stile
+                b = (bb * vert_ao + grain * 255.0) * stile
             elif pattern == "tile":
                 edge_d = min(u, 1.0 - u, v, 1.0 - v)
-                grout = 0.72 if edge_d < 0.045 else 1.0
-                speck = 0.04 * math.sin(u * 31.0) * math.cos(v * 29.0)
+                grout = 0.74 if edge_d < 0.042 else 1.0
+                speck = 0.035 * math.sin(u * 31.0) * math.cos(v * 29.0)
                 r = (br * (1.0 - v * 0.14) + speck * 255.0) * grout
                 g = (bg * (1.0 - v * 0.14) + speck * 255.0) * grout
                 b = (bb * (1.0 - v * 0.14) + speck * 255.0) * grout

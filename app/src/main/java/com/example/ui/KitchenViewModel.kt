@@ -7,8 +7,11 @@ import com.example.audio.BackgroundMusicEngine
 import com.example.audio.BgmTrack
 import com.example.audio.SoundEffectsEngine
 import com.example.audio.VoiceChatManager
+import com.example.data.DevicePerformanceProfile
 import com.example.data.GameSettings
 import com.example.data.KitchenRepository
+import com.example.data.QualityPreset
+import com.example.data.ResolvedRenderProfile
 import com.example.data.SettingsPreferences
 import com.example.engine.KitchenSimulation
 import com.example.model.ChatMessage
@@ -61,7 +64,14 @@ class KitchenViewModel(
     private val repository: KitchenRepository,
     val currentUserId: String,
     initialDisplayName: String,
-    private val settingsPreferences: SettingsPreferences? = null
+    private val settingsPreferences: SettingsPreferences? = null,
+    val deviceProfile: DevicePerformanceProfile = DevicePerformanceProfile(
+        cpuCores = 4,
+        memoryClassMb = 256,
+        isLowRamDevice = false,
+        isEmulatorOrWeakGpu = false,
+        recommendedPreset = QualityPreset.HIGH
+    )
 ) : ViewModel() {
 
     val sfx = SoundEffectsEngine()
@@ -86,6 +96,17 @@ class KitchenViewModel(
     private val _settingsState = MutableStateFlow(settingsPreferences?.load() ?: GameSettings())
     val settingsState = _settingsState.asStateFlow()
 
+    private val _resolvedRenderProfile = MutableStateFlow(
+        _settingsState.value.resolveRenderProfile(deviceProfile.recommendedPreset)
+    )
+    val resolvedRenderProfile = _resolvedRenderProfile.asStateFlow()
+
+    private val _liveFps = MutableStateFlow(60)
+    val liveFps = _liveFps.asStateFlow()
+
+    private val _liveFrameMs = MutableStateFlow(16.6f)
+    val liveFrameMs = _liveFrameMs.asStateFlow()
+
     private val _sfxMuted = MutableStateFlow(_settingsState.value.sfxMuted)
     val sfxMuted = _sfxMuted.asStateFlow()
 
@@ -98,6 +119,19 @@ class KitchenViewModel(
     @Volatile
     var currentSimulation: KitchenSimulation? = null
         private set
+
+    private var hudEmitAccum = 0f
+    private var lastHudSecond = -1
+    private var lastHudScore = -1
+    private var lastHudOrderCount = -1
+    private var lastHudServed = -1
+    private var lastHudFires = -1
+    private var lastHudTargetX = Int.MIN_VALUE
+    private var lastHudTargetZ = Int.MIN_VALUE
+    private var lastHudHolding = ""
+    private var lastHudChefIndex = -1
+    private var lastHudShiftEnded = false
+    private var lastHudPrepPaused = false
 
     @Volatile var joyX: Float = 0f
     @Volatile var joyY: Float = 0f
@@ -271,36 +305,69 @@ class KitchenViewModel(
     }
 
     fun updateSettings(next: GameSettings) {
-        val clamped = next.copy(
-            sfxVolume = next.sfxVolume.coerceIn(0f, 1f),
-            bgmVolume = next.bgmVolume.coerceIn(0f, 1f),
-            joystickScale = next.joystickScale.coerceIn(0.85f, 1.25f)
-        )
+        val clamped = next.clamped()
         _settingsState.value = clamped
-        _sfxMuted.value = clamped.sfxMuted
-        _bgmMuted.value = clamped.bgmMuted
+        _sfxMuted.value = clamped.sfxMuted || clamped.muteAll
+        _bgmMuted.value = clamped.bgmMuted || clamped.muteAll
         applySettingsToEngines(clamped)
         settingsPreferences?.save(clamped)
     }
 
+    fun applyQualityPreset(preset: QualityPreset) {
+        updateSettings(_settingsState.value.withQualityPreset(preset, deviceProfile.recommendedPreset))
+    }
+
+    fun applyRecommendedPreset() {
+        updateSettings(
+            _settingsState.value.withQualityPreset(QualityPreset.AUTO, deviceProfile.recommendedPreset)
+                .copy(lowEndDeviceMode = deviceProfile.recommendedPreset == QualityPreset.LOW)
+        )
+    }
+
+    fun resetSettingsToDefaults() {
+        updateSettings(GameSettings().withQualityPreset(QualityPreset.AUTO, deviceProfile.recommendedPreset))
+    }
+
+    fun playAudioTestMix() {
+        sfx.playTestMix()
+    }
+
+    fun updateLiveFpsTelemetry(fps: Int, frameMs: Float) {
+        if (_liveFps.value != fps) _liveFps.value = fps
+        if (kotlin.math.abs(_liveFrameMs.value - frameMs) > 0.3f) _liveFrameMs.value = frameMs
+    }
+
     private fun applySettingsToEngines(settings: GameSettings) {
-        sfx.masterVolume = settings.sfxVolume
-        sfx.muted = settings.sfxMuted
-        bgm.masterVolume = settings.bgmVolume
-        bgm.muted = settings.bgmMuted
+        val resolved = settings.resolveRenderProfile(deviceProfile.recommendedPreset)
+        _resolvedRenderProfile.value = resolved
+
+        sfx.masterVolume = settings.effectiveSfxVolume()
+        sfx.muted = settings.muteAll || settings.sfxMuted
+        sfx.uiVolume = settings.effectiveUiVolume()
+        sfx.uiMuted = settings.muteAll || settings.uiMuted
+        sfx.ambientVolume = settings.effectiveAmbientVolume()
+        sfx.ambientMuted = settings.muteAll || settings.ambientMuted
+
+        bgm.masterVolume = settings.effectiveBgmVolume()
+        bgm.muted = settings.muteAll || settings.bgmMuted
+
+        voiceChat.setVoiceVolume(settings.effectiveVoiceVolume())
+        voiceChat.setSpeakerMuted(settings.muteAll || settings.voiceMuted)
+
         currentSimulation?.let { sim ->
             sim.cameraShakeEnabled = settings.cameraShakeEnabled
             sim.autoAssistEnabled = settings.sousChefAutoAssist
+            sim.particleQuality = resolved.particleQuality
         }
     }
 
     fun toggleSfxMute() {
-        val next = !_sfxMuted.value
+        val next = !_settingsState.value.sfxMuted
         updateSettings(_settingsState.value.copy(sfxMuted = next))
     }
 
     fun toggleBgmMute() {
-        val next = !_bgmMuted.value
+        val next = !_settingsState.value.bgmMuted
         updateSettings(_settingsState.value.copy(bgmMuted = next))
     }
 
@@ -388,7 +455,8 @@ class KitchenViewModel(
     // SOLO CAMPAIGN SESSION
     // ------------------------------------------------------------------------
 
-    fun shouldAutoShowGuide(level: LevelConfig): Boolean = level.id !in seenGuideLevels
+    fun shouldAutoShowGuide(level: LevelConfig): Boolean =
+        _settingsState.value.tutorialHintsEnabled && level.id !in seenGuideLevels
 
     fun markGuideSeen(levelId: String) {
         seenGuideLevels.add(levelId)
@@ -399,6 +467,7 @@ class KitchenViewModel(
         resultSavedForMatch = false
         gameplayPaused = false
         _lastShiftReward.value = null
+        val resolved = _resolvedRenderProfile.value
         val sim = KitchenSimulation(
             level = level,
             isSoloMode = true,
@@ -408,6 +477,7 @@ class KitchenViewModel(
         ).apply {
             cameraShakeEnabled = _settingsState.value.cameraShakeEnabled
             autoAssistEnabled = _settingsState.value.sousChefAutoAssist
+            particleQuality = resolved.particleQuality
         }
         sim.initSoloChefs(
             playerName = prof.displayName,
@@ -416,12 +486,28 @@ class KitchenViewModel(
             trail = ChefTrail.fromId(prof.equippedTrailId)
         )
         currentSimulation = sim
+        resetHudTracker()
         _hudState.value = sim.buildHudState()
         _currentScreen.value = AppScreen.GAME
         bgm.setTrack(
             if (sim.prepTimerPaused) BgmTrack.PREP_CALM else BgmTrack.forWorldTheme(level.worldTheme),
             isHurryUp = false
         )
+    }
+
+    private fun resetHudTracker() {
+        hudEmitAccum = 0f
+        lastHudSecond = -1
+        lastHudScore = -1
+        lastHudOrderCount = -1
+        lastHudServed = -1
+        lastHudFires = -1
+        lastHudTargetX = Int.MIN_VALUE
+        lastHudTargetZ = Int.MIN_VALUE
+        lastHudHolding = ""
+        lastHudChefIndex = -1
+        lastHudShiftEnded = false
+        lastHudPrepPaused = false
     }
 
     // ------------------------------------------------------------------------
@@ -643,9 +729,11 @@ class KitchenViewModel(
             sfx = sfx
         ).apply {
             cameraShakeEnabled = _settingsState.value.cameraShakeEnabled
+            particleQuality = _resolvedRenderProfile.value.particleQuality
         }
         sim.syncRosterFromRoomPlayers(roomPlayers.value, localTrail)
         currentSimulation = sim
+        resetHudTracker()
         _hudState.value = sim.buildHudState()
         _currentScreen.value = AppScreen.GAME
         bgm.setTrack(
@@ -721,37 +809,66 @@ class KitchenViewModel(
                 remotePlayers = if (sim.isSoloMode) emptyList() else roomPlayers.value
             )
         }
-        val hud = sim.buildHudState()
-        _hudState.value = hud
 
-        if (!hud.shiftEnded) {
-            when {
-                hud.fireCount > 0 -> bgm.setTrack(BgmTrack.DANGER_FIRE, isHurryUp = true)
-                !hud.prepTimerPaused && hud.remainingSec in 1..25 ->
-                    bgm.setTrack(BgmTrack.HURRY_UP, isHurryUp = true)
-                hud.prepTimerPaused ->
-                    bgm.setTrack(BgmTrack.PREP_CALM, isHurryUp = false)
-                else ->
-                    bgm.setTrack(BgmTrack.forWorldTheme(hud.worldTheme), isHurryUp = false)
-            }
-        } else {
-            bgm.setTrack(
-                if (hud.earnedStars > 0) BgmTrack.RESULTS_VICTORY else BgmTrack.RESULTS_DEFEAT,
-                isHurryUp = false
-            )
-            if (!resultSavedForMatch) {
-                resultSavedForMatch = true
-                sfx.playStarEarned(hud.earnedStars)
-                viewModelScope.launch {
-                    repository.recordShiftResult(
-                        levelId = sim.level.id,
-                        score = hud.score,
-                        stars = hud.earnedStars,
-                        ordersServed = hud.ordersServed,
-                        isOnlineCoop = !sim.isSoloMode
-                    ).onSuccess { reward ->
-                        _lastShiftReward.value = reward
-                        sfx.playCoin()
+        hudEmitAccum += dt
+        val curSec = sim.remainingSec.toInt().coerceAtLeast(0)
+        val curHolding = sim.getLocalChef()?.holdingItem?.label() ?: ""
+        val discreteChanged = curSec != lastHudSecond ||
+            sim.score != lastHudScore ||
+            sim.orders.size != lastHudOrderCount ||
+            sim.ordersServed != lastHudServed ||
+            sim.highlightedX != lastHudTargetX ||
+            sim.highlightedZ != lastHudTargetZ ||
+            curHolding != lastHudHolding ||
+            sim.activeSoloChefIndex != lastHudChefIndex ||
+            sim.shiftEnded != lastHudShiftEnded ||
+            sim.prepTimerPaused != lastHudPrepPaused
+
+        if (discreteChanged || hudEmitAccum >= 0.08f) {
+            hudEmitAccum = 0f
+            val hud = sim.buildHudState()
+            lastHudSecond = curSec
+            lastHudScore = sim.score
+            lastHudOrderCount = sim.orders.size
+            lastHudServed = sim.ordersServed
+            lastHudFires = hud.fireCount
+            lastHudTargetX = sim.highlightedX
+            lastHudTargetZ = sim.highlightedZ
+            lastHudHolding = curHolding
+            lastHudChefIndex = sim.activeSoloChefIndex
+            lastHudShiftEnded = sim.shiftEnded
+            lastHudPrepPaused = sim.prepTimerPaused
+            _hudState.value = hud
+
+            if (!hud.shiftEnded) {
+                when {
+                    hud.fireCount > 0 -> bgm.setTrack(BgmTrack.DANGER_FIRE, isHurryUp = true)
+                    !hud.prepTimerPaused && hud.remainingSec in 1..25 ->
+                        bgm.setTrack(BgmTrack.HURRY_UP, isHurryUp = true)
+                    hud.prepTimerPaused ->
+                        bgm.setTrack(BgmTrack.PREP_CALM, isHurryUp = false)
+                    else ->
+                        bgm.setTrack(BgmTrack.forWorldTheme(hud.worldTheme), isHurryUp = false)
+                }
+            } else {
+                bgm.setTrack(
+                    if (hud.earnedStars > 0) BgmTrack.RESULTS_VICTORY else BgmTrack.RESULTS_DEFEAT,
+                    isHurryUp = false
+                )
+                if (!resultSavedForMatch) {
+                    resultSavedForMatch = true
+                    sfx.playStarEarned(hud.earnedStars)
+                    viewModelScope.launch {
+                        repository.recordShiftResult(
+                            levelId = sim.level.id,
+                            score = hud.score,
+                            stars = hud.earnedStars,
+                            ordersServed = hud.ordersServed,
+                            isOnlineCoop = !sim.isSoloMode
+                        ).onSuccess { reward ->
+                            _lastShiftReward.value = reward
+                            sfx.playCoin()
+                        }
                     }
                 }
             }

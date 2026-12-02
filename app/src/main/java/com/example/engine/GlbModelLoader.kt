@@ -570,7 +570,32 @@ class GlbModelLibrary {
         }
     }
 
+    private var currentTextureDetail: Int = -1
+
+    fun applyTextureDetail(detail: Int) {
+        val clamped = detail.coerceIn(0, 2)
+        if (clamped == currentTextureDetail) return
+        currentTextureDetail = clamped
+        val minFilter = when (clamped) {
+            0 -> GLES20.GL_LINEAR
+            1 -> GLES20.GL_LINEAR_MIPMAP_NEAREST
+            else -> GLES20.GL_LINEAR_MIPMAP_LINEAR
+        }
+        val magFilter = if (clamped == 0) GLES20.GL_NEAREST else GLES20.GL_LINEAR
+        for (model in models.values) {
+            for (mat in model.materials) {
+                if (mat.textureId != 0) {
+                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mat.textureId)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, minFilter)
+                    GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, magFilter)
+                }
+            }
+        }
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+    }
+
     fun release() {
+        currentTextureDetail = -1
         models.values.forEach { it.release() }
         models.clear()
         chefPlayable = null

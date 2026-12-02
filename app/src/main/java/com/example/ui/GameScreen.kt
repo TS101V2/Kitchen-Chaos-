@@ -83,10 +83,12 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -99,7 +101,6 @@ import com.example.engine.Kitchen3DRenderer
 import com.example.model.KitchenGuideInfo
 import com.example.model.LevelCatalog
 import com.example.model.LevelGuideCatalog
-import com.example.model.OrderTicket
 import com.example.ui.theme.BasilGreen
 import com.example.ui.theme.BerryChef
 import com.example.ui.theme.CocoaMuted
@@ -147,6 +148,9 @@ fun GameScreen(viewModel: KitchenViewModel) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val hud by viewModel.hudState.collectAsStateWithLifecycle()
     val settings by viewModel.settingsState.collectAsStateWithLifecycle()
+    val resolvedProfile by viewModel.resolvedRenderProfile.collectAsStateWithLifecycle()
+    val liveFps by viewModel.liveFps.collectAsStateWithLifecycle()
+    val liveFrameMs by viewModel.liveFrameMs.collectAsStateWithLifecycle()
     val sfxMuted by viewModel.sfxMuted.collectAsStateWithLifecycle()
     val bgmMuted by viewModel.bgmMuted.collectAsStateWithLifecycle()
     val lastShiftReward by viewModel.lastShiftReward.collectAsStateWithLifecycle()
@@ -178,17 +182,50 @@ fun GameScreen(viewModel: KitchenViewModel) {
         if (granted) viewModel.toggleMicVoiceChat()
     }
 
+    val renderer = remember {
+        Kitchen3DRenderer(
+            assetManager = context.assets,
+            simulationProvider = { viewModel.currentSimulation },
+            onFrameTick = { dt -> viewModel.onRenderFrameTick(dt) }
+        )
+    }
+
     val glView = remember {
         GLSurfaceView(context).apply {
             setEGLContextClientVersion(2)
-            setRenderer(
-                Kitchen3DRenderer(
-                    assetManager = context.assets,
-                    simulationProvider = { viewModel.currentSimulation },
-                    onFrameTick = { dt -> viewModel.onRenderFrameTick(dt) }
-                )
-            )
+            setRenderer(renderer)
             renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
+        }
+    }
+
+    var viewportSize by remember { mutableStateOf(IntSize.Zero) }
+
+    LaunchedEffect(resolvedProfile, settings.cameraFollowEnabled) {
+        renderer.renderProfile = resolvedProfile
+        renderer.cameraFollowEnabled = settings.cameraFollowEnabled
+    }
+
+    LaunchedEffect(viewportSize, resolvedProfile.resolutionScale) {
+        if (viewportSize.width > 0 && viewportSize.height > 0) {
+            val scale = resolvedProfile.resolutionScale.coerceIn(0.55f, 1.0f)
+            runCatching {
+                if (scale >= 0.99f) {
+                    glView.holder.setSizeFromLayout()
+                } else {
+                    val w = (viewportSize.width * scale).toInt().coerceAtLeast(320)
+                    val h = (viewportSize.height * scale).toInt().coerceAtLeast(180)
+                    glView.holder.setFixedSize(w, h)
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(settings.showFpsCounter, settingsOpen) {
+        if (settings.showFpsCounter || settingsOpen) {
+            while (true) {
+                viewModel.updateLiveFpsTelemetry(renderer.currentFps, renderer.avgFrameMs)
+                delay(450)
+            }
         }
     }
 
@@ -206,7 +243,11 @@ fun GameScreen(viewModel: KitchenViewModel) {
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .onSizeChanged { viewportSize = it }
+    ) {
         // 1. Live 3D Overcooked-Style OpenGL Viewport
         AndroidView(
             factory = { glView },
@@ -214,29 +255,29 @@ fun GameScreen(viewModel: KitchenViewModel) {
         )
 
         // 2. Slim Landscape Overcooked HUD Overlay
+        val safePadH = (10 + settings.safeAreaExtraDp).dp
+        val safePadV = (6 + settings.safeAreaExtraDp / 2).dp
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .safeDrawingPadding()
-                .padding(horizontal = 10.dp, vertical = 6.dp)
+                .padding(horizontal = safePadH, vertical = safePadV)
         ) {
-            // Top-Left: Hanging Overcooked Order Tickets Rail
-            Row(
+            // Top-Left: Hanging Torn Paper Order Receipts Conveyor Rail
+            OrderReceiptConveyorRail(
+                orders = hud.orders,
+                matchedRecipeId = hud.activeChefItem?.matchedRecipeId,
+                ordersServedCount = hud.ordersServed,
+                ordersFailedCount = hud.ordersFailed,
+                compactReceipts = settings.compactReceipts,
+                uiScale = settings.uiScale,
+                largerText = settings.largerText,
+                highContrastHud = settings.highContrastHud,
+                animationsEnabled = settings.interfaceAnimationsEnabled,
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .fillMaxWidth(0.54f)
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                hud.orders.forEachIndexed { idx, ticket ->
-                    val readyMatch = hud.activeChefItem?.matchedRecipeId == ticket.recipe.id
-                    CompactOrderTicket(
-                        ticket = ticket,
-                        isFifoFront = (idx == 0),
-                        isReadyToServe = readyMatch
-                    )
-                }
-            }
+                    .fillMaxWidth(0.56f)
+            )
 
             // Top-Right: Sleek Timer + Score + Tiny Comms/Guide/Pause Pills
             Row(
@@ -385,6 +426,33 @@ fun GameScreen(viewModel: KitchenViewModel) {
                 )
             }
 
+            if (settings.showFpsCounter) {
+                Surface(
+                    color = if (settings.highContrastHud) Color(0xF00E0A09) else Color(0xC81A1210),
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        when {
+                            liveFps >= 50 -> BasilGreen
+                            liveFps >= 28 -> SaffronGold
+                            else -> Color(0xFFE63946)
+                        }
+                    ),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 42.dp)
+                        .testTag("hud_fps_counter")
+                ) {
+                    Text(
+                        text = "$liveFps FPS • ${"%.1f".format(liveFrameMs)} ms • ${(resolvedProfile.resolutionScale * 100).toInt()}%",
+                        color = Color.White,
+                        fontSize = if (settings.largerText) 11.sp else 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+
             // Center-Top Alert / Score Pop Banner
             Column(
                 modifier = Modifier
@@ -433,34 +501,37 @@ fun GameScreen(viewModel: KitchenViewModel) {
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 VirtualJoystick(
-                    scaleFactor = settings.joystickScale,
+                    scaleFactor = (settings.joystickScale * settings.uiScale).coerceIn(0.75f, 1.35f),
                     modifier = Modifier.testTag("virtual_joystick"),
                     onStickMoved = { dx, dy ->
-                        viewModel.joyX = dx
-                        viewModel.joyY = dy
+                        val sens = settings.joystickSensitivity
+                        viewModel.joyX = (dx * sens).coerceIn(-1f, 1f)
+                        viewModel.joyY = (dy * sens).coerceIn(-1f, 1f)
                     }
                 )
 
-                if (hud.activeChefHolding.isNotBlank() || hud.targetHint.isNotBlank()) {
+                val showHint = settings.tutorialHintsEnabled && hud.targetHint.isNotBlank()
+                if (hud.activeChefHolding.isNotBlank() || showHint) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        if (hud.targetHint.isNotBlank()) {
+                        if (showHint) {
                             Surface(
-                                color = Color(0xCC261712),
-                                shape = RoundedCornerShape(8.dp)
+                                color = if (settings.highContrastHud) Color(0xF0140B08) else Color(0xCC261712),
+                                shape = RoundedCornerShape(8.dp),
+                                border = if (settings.highContrastHud) BorderStroke(1.dp, SaffronGold) else null
                             ) {
                                 Text(
                                     text = hud.targetHint,
                                     color = SaffronGold,
-                                    style = MaterialTheme.typography.labelSmall,
+                                    style = if (settings.largerText) MaterialTheme.typography.labelLarge else MaterialTheme.typography.labelSmall,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                                 )
                             }
                         }
                         if (hud.activeChefHolding.isNotBlank()) {
                             Surface(
-                                color = Color(0xE6FFF8EE),
+                                color = if (settings.highContrastHud) Color(0xFFFFFFFF) else Color(0xE6FFF8EE),
                                 shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.5.dp, CocoaOutline)
+                                border = BorderStroke(if (settings.highContrastHud) 2.dp else 1.5.dp, CocoaOutline)
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -741,7 +812,14 @@ fun GameScreen(viewModel: KitchenViewModel) {
         if (settingsOpen && !hud.shiftEnded) {
             KitchenSettingsDialog(
                 settings = settings,
+                deviceProfile = viewModel.deviceProfile,
+                liveFps = liveFps,
+                liveFrameMs = liveFrameMs,
                 onUpdate = { viewModel.updateSettings(it) },
+                onApplyPreset = { viewModel.applyQualityPreset(it) },
+                onApplyRecommended = { viewModel.applyRecommendedPreset() },
+                onTestAudio = { viewModel.playAudioTestMix() },
+                onResetDefaults = { viewModel.resetSettingsToDefaults() },
                 onDismiss = { settingsOpen = false }
             )
         }
@@ -915,83 +993,6 @@ private fun ResultStatTile(
                 color = CocoaMuted,
                 maxLines = 1
             )
-        }
-    }
-}
-
-@Composable
-private fun CompactOrderTicket(
-    ticket: OrderTicket,
-    isFifoFront: Boolean,
-    isReadyToServe: Boolean = false
-) {
-    val ratio = (ticket.remainingSec / ticket.maxSec).coerceIn(0f, 1f)
-    val barColor = when {
-        ratio > 0.5f -> BasilGreen
-        ratio > 0.25f -> SaffronGold
-        else -> Color(0xFFE63946)
-    }
-
-    Surface(
-        color = if (isReadyToServe) Color(0xFFE7F9EC) else WarmCardLight,
-        shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(
-            width = if (isReadyToServe || isFifoFront) 2.2.dp else 1.5.dp,
-            color = when {
-                isReadyToServe -> BasilGreen
-                isFifoFront -> SaffronGold
-                else -> CocoaOutline
-            }
-        ),
-        shadowElevation = 4.dp,
-        modifier = Modifier.widthIn(min = 104.dp)
-    ) {
-        Column(modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)) {
-            LinearProgressIndicator(
-                progress = { ratio },
-                color = barColor,
-                trackColor = Color(0xFFE5D7CA),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(4.dp)
-                    .clip(RoundedCornerShape(2.dp))
-            )
-            Spacer(modifier = Modifier.height(3.dp))
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Text(
-                    text = ticket.recipe.name,
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = EspressoInk,
-                    maxLines = 1
-                )
-                if (isReadyToServe) {
-                    Surface(color = BasilGreen, shape = RoundedCornerShape(4.dp)) {
-                        Text(
-                            text = "SERVE!",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.ExtraBold,
-                            color = Color.White,
-                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
-                        )
-                    }
-                }
-            }
-            Spacer(modifier = Modifier.height(3.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                ticket.recipe.requiredIngredients.forEach { spec ->
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                    ) {
-                        IngredientIconBadge(spec = spec, sizeDp = 22.dp)
-                        PrepActionPill(spec = spec)
-                    }
-                }
-            }
         }
     }
 }

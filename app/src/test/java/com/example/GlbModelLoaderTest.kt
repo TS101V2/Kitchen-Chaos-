@@ -117,7 +117,11 @@ class GlbModelLoaderTest {
         val counter = assets.open("models/station_counter.glb").use { GlbParser.parse(it, "station_counter.glb") }
         val counterPartNames = counter.parts.map { it.name }.toSet()
         assertTrue(counterPartNames.contains("CounterTop"))
+        assertTrue(counterPartNames.contains("CabinetBody"))
         assertTrue(counterPartNames.contains("CabinetDrawerFront"))
+        assertTrue(counterPartNames.contains("BrassPulls"))
+        assertTrue(counterPartNames.contains("CornerFeet"))
+        assertTrue("station_counter.glb should remain mobile-optimized (<= 3000 tris)", counter.totalTriangles <= 3000)
     }
 
     @Test

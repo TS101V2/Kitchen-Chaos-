@@ -22,6 +22,8 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.random.Random
 
+import com.example.data.ResolvedRenderProfile
+
 class Kitchen3DRenderer(
     private val assetManager: AssetManager? = null,
     private val simulationProvider: () -> KitchenSimulation?,
@@ -35,9 +37,102 @@ class Kitchen3DRenderer(
     private var lastFrameNs = System.nanoTime()
     private var animTime = 0f
 
+    @Volatile
+    var renderProfile: ResolvedRenderProfile = ResolvedRenderProfile(
+        fpsLimit = 60,
+        resolutionScale = 1.0f,
+        shadowQuality = 2,
+        ambientOcclusion = true,
+        outlinesEnabled = true,
+        lightingQuality = 1,
+        textureDetail = 2,
+        particleQuality = 2
+    )
+
+    @Volatile
+    var cameraFollowEnabled: Boolean = true
+
+    @Volatile
+    var currentFps: Int = 60
+        private set
+
+    @Volatile
+    var avgFrameMs: Float = 16.6f
+        private set
+
+    private var fpsAccumNs: Long = 0L
+    private var fpsFrames: Int = 0
+
+    // Zero-allocation reusable style & cached GLB lambdas
+    private val styleScratch = GlbPartStyle()
+    private var curCounterR = 0.80f
+    private var curCounterG = 0.32f
+    private var curCounterB = 0.22f
+    private var curCounterRecolor = 0f
+    private var curCounterTargetBoost = 0f
+
+    private var curStoveGlow = false
+    private var curStoveTargetBoost = 0f
+
+    private val heldItemCallback: (HeldItem, Float, Float, Float, Float) -> Unit = { item, ix, iy, iz, yawDeg ->
+        drawHeldItem(item, ix, iy, iz, yawDeg, simmering = false)
+    }
+
+    private val dirtyPlateStyleOverride: (GlbGpuPart, GlbGpuMaterial) -> GlbPartStyle = { _, _ ->
+        styleScratch.set(tintR = 0.72f, tintG = 0.64f, tintB = 0.52f, recolorMix = 0.68f)
+    }
+
+    private val burntIngredientStyleOverride: (GlbGpuPart, GlbGpuMaterial) -> GlbPartStyle = { _, _ ->
+        styleScratch.set(tintR = 0.20f, tintG = 0.17f, tintB = 0.16f, recolorMix = 0.88f)
+    }
+
+    private val rawPattyStyleOverride: (GlbGpuPart, GlbGpuMaterial) -> GlbPartStyle = { _, _ ->
+        styleScratch.set(tintR = 0.96f, tintG = 0.50f, tintB = 0.48f, recolorMix = 0.72f)
+    }
+
+    private val rawShrimpStyleOverride: (GlbGpuPart, GlbGpuMaterial) -> GlbPartStyle = { _, _ ->
+        styleScratch.set(tintR = 0.74f, tintG = 0.76f, tintB = 0.82f, recolorMix = 0.62f)
+    }
+
+    private val counterMaterialOverride: (GlbGpuPart, GlbGpuMaterial) -> GlbPartStyle? = { part, _ ->
+        when (part.name) {
+            "CabinetDrawerFront" -> styleScratch.set(
+                tintR = curCounterR,
+                tintG = curCounterG,
+                tintB = curCounterB,
+                recolorMix = curCounterRecolor
+            )
+            "CounterTop" -> if (curCounterTargetBoost > 0f) {
+                styleScratch.set(emissiveBoost = curCounterTargetBoost * 0.6f)
+            } else null
+            else -> null
+        }
+    }
+
+    private val stovePartFilter: (GlbGpuPart) -> Boolean = { it.name != "CopperPotOnStove" }
+
+    private val stoveMaterialOverride: (GlbGpuPart, GlbGpuMaterial) -> GlbPartStyle? = { part, _ ->
+        when (part.name) {
+            "BurnerAndOvenGlow" -> styleScratch.set(
+                emissiveBoost = if (curStoveGlow) 0.55f else -0.02f,
+                tintR = if (curStoveGlow) 1.0f else 0.58f,
+                tintG = if (curStoveGlow) 0.75f else 0.42f,
+                tintB = if (curStoveGlow) 0.45f else 0.36f,
+                outlineWidth = 0f
+            )
+            "StoveCooktop" -> if (curStoveTargetBoost > 0f) {
+                styleScratch.set(emissiveBoost = curStoveTargetBoost * 0.5f)
+            } else null
+            else -> null
+        }
+    }
+
     override fun onSurfaceCreated(unused: GL10?, config: EGLConfig?) {
+        gl.updateRenderProfile(renderProfile)
         gl.initGl(config, assetManager)
         lastFrameNs = System.nanoTime()
+        fpsAccumNs = 0L
+        fpsFrames = 0
     }
 
     override fun onSurfaceChanged(unused: GL10?, width: Int, height: Int) {
@@ -52,9 +147,23 @@ class Kitchen3DRenderer(
 
     override fun onDrawFrame(unused: GL10?) {
         val now = System.nanoTime()
-        val dt = ((now - lastFrameNs) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
+        val elapsedNs = (now - lastFrameNs).coerceAtLeast(1_000_000L)
+        val dt = (elapsedNs / 1_000_000_000f).coerceIn(0.001f, 0.05f)
         lastFrameNs = now
         animTime += dt
+
+        fpsAccumNs += elapsedNs
+        fpsFrames++
+        if (fpsAccumNs >= 450_000_000L && fpsFrames > 0) {
+            val sec = fpsAccumNs / 1_000_000_000.0
+            currentFps = (fpsFrames / sec).toInt().coerceIn(1, 240)
+            avgFrameMs = ((fpsAccumNs / fpsFrames.toDouble()) / 1_000_000.0).toFloat()
+            fpsAccumNs = 0L
+            fpsFrames = 0
+        }
+
+        val profile = renderProfile
+        gl.updateRenderProfile(profile)
 
         onFrameTick(dt)
 
@@ -63,83 +172,99 @@ class Kitchen3DRenderer(
         setWorldBackdropColor(theme)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
 
-        if (sim == null) return
+        if (sim != null) {
+            gl.useMainProgram(GLES20.GL_BACK)
+            setWorldBounceLight(theme)
 
-        gl.useMainProgram(GLES20.GL_BACK)
-        setWorldBounceLight(theme)
+            val centerX = sim.level.width * 0.5f
+            val centerZ = sim.level.height * 0.5f
+            val localChef = sim.getLocalChef()
+            val followWeight = if (cameraFollowEnabled) 0.14f else 0f
+            val targetX = centerX + ((localChef?.x ?: centerX) - centerX) * followWeight
+            val targetZ = centerZ + ((localChef?.z ?: centerZ) - centerZ) * followWeight * 0.85f
 
-        val centerX = sim.level.width * 0.5f
-        val centerZ = sim.level.height * 0.5f
-        val localChef = sim.getLocalChef()
-        val targetX = centerX + ((localChef?.x ?: centerX) - centerX) * 0.14f
-        val targetZ = centerZ + ((localChef?.z ?: centerZ) - centerZ) * 0.12f
+            val shakeX = if (sim.screenShake > 0f) (Random.nextFloat() - 0.5f) * sim.screenShake * 0.4f else 0f
+            val shakeY = if (sim.screenShake > 0f) (Random.nextFloat() - 0.5f) * sim.screenShake * 0.3f else 0f
 
-        val shakeX = if (sim.screenShake > 0f) (Random.nextFloat() - 0.5f) * sim.screenShake * 0.4f else 0f
-        val shakeY = if (sim.screenShake > 0f) (Random.nextFloat() - 0.5f) * sim.screenShake * 0.3f else 0f
+            gl.updateViewProjection(
+                eyeX = targetX + shakeX,
+                eyeY = 11.8f + shakeY,
+                eyeZ = targetZ + 8.8f,
+                centerX = targetX,
+                centerY = 0.20f,
+                centerZ = targetZ + 0.15f
+            )
 
-        gl.updateViewProjection(
-            eyeX = targetX + shakeX,
-            eyeY = 11.8f + shakeY,
-            eyeZ = targetZ + 8.8f,
-            centerX = targetX,
-            centerY = 0.20f,
-            centerZ = targetZ + 0.15f
-        )
+            drawWorldEnvironmentBase(sim)
 
-        drawWorldEnvironmentBase(sim)
-
-        for (z in 0 until sim.level.height) {
-            for (x in 0 until sim.level.width) {
-                val cell = sim.grid[z][x]
-                val isTargeted = (x == sim.highlightedX && z == sim.highlightedZ)
-                drawStationCell(sim, cell, isTargeted)
+            for (z in 0 until sim.level.height) {
+                for (x in 0 until sim.level.width) {
+                    val cell = sim.grid[z][x]
+                    val isTargeted = (x == sim.highlightedX && z == sim.highlightedZ)
+                    drawStationCell(sim, cell, isTargeted)
+                }
             }
-        }
 
-        // Throw landing arc + reticle preview when holding a throwable ingredient
-        if (localChef != null && localChef.respawnTimer <= 0f && localChef.holdingItem?.kind == ItemKind.INGREDIENT) {
-            drawThrowArcPreview(sim, localChef)
-        }
+            // Throw landing arc + reticle preview when holding a throwable ingredient
+            if (localChef != null && localChef.respawnTimer <= 0f && localChef.holdingItem?.kind == ItemKind.INGREDIENT) {
+                drawThrowArcPreview(sim, localChef)
+            }
 
-        for (proj in sim.projectiles) {
-            drawHeldItem(proj.item, proj.x, proj.y, proj.z, animTime * 240f, simmering = false)
-        }
+            for (proj in sim.projectiles) {
+                drawHeldItem(proj.item, proj.x, proj.y, proj.z, animTime * 240f, simmering = false)
+            }
 
-        for (fi in sim.floorItems) {
-            gl.drawMesh(meshes.cylinder, fi.x + 0.03f, 0.015f, fi.z + 0.03f, 0.42f, 0.018f, 0.42f, 0f, 0.06f, 0.05f, 0.05f, 0.30f, 0f, 0f)
-            drawHeldItem(fi.item, fi.x, 0.05f + fi.yOffset, fi.z, fi.rotY, simmering = false)
-        }
+            val showShadows = profile.shadowQuality > 0
+            for (fi in sim.floorItems) {
+                if (showShadows) {
+                    gl.drawMesh(meshes.cylinder, fi.x + 0.03f, 0.015f, fi.z + 0.03f, 0.42f, 0.018f, 0.42f, 0f, 0.06f, 0.05f, 0.05f, 0.30f, 0f, 0f)
+                }
+                drawHeldItem(fi.item, fi.x, 0.05f + fi.yOffset, fi.z, fi.rotY, simmering = false)
+            }
 
-        for (chef in sim.chefs) {
-            if (chef.respawnTimer <= 0f) {
-                gl.drawChefBody(chef, animTime, isActive = (chef == localChef)) { item, ix, iy, iz, yawDeg ->
-                    drawHeldItem(item, ix, iy, iz, yawDeg, simmering = false)
+            for (chef in sim.chefs) {
+                if (chef.respawnTimer <= 0f) {
+                    gl.drawChefBody(chef, animTime, isActive = (chef == localChef), drawHeldItemFn = heldItemCallback)
+                }
+            }
+
+            for (p in sim.particles) {
+                val alpha = (p.life / p.maxLife).coerceIn(0f, 1f)
+                val rot = animTime * 200f + p.spin
+                when (p.shape) {
+                    ParticleShape.SPHERE -> gl.drawMesh(
+                        meshes.sphere,
+                        p.x, p.y, p.z,
+                        p.size * alpha, p.size * alpha, p.size * alpha,
+                        0f, p.r, p.g, p.b, alpha * 0.92f, 0.35f, 0.10f
+                    )
+                    ParticleShape.SPARK -> gl.drawMesh(
+                        meshes.spark,
+                        p.x, p.y, p.z,
+                        p.size * alpha * 1.15f, p.size * alpha * 1.4f, p.size * alpha * 1.15f,
+                        rot, p.r, p.g, p.b, alpha, 0.55f, 0.35f
+                    )
+                    ParticleShape.CONFETTI -> gl.drawMesh(
+                        meshes.bevelBox,
+                        p.x, p.y, p.z,
+                        p.size * 1.4f, p.size * 0.35f, p.size * 0.9f,
+                        rot * 1.4f, p.r, p.g, p.b, alpha, 0.45f, 0.30f
+                    )
                 }
             }
         }
 
-        for (p in sim.particles) {
-            val alpha = (p.life / p.maxLife).coerceIn(0f, 1f)
-            val rot = animTime * 200f + p.spin
-            when (p.shape) {
-                ParticleShape.SPHERE -> gl.drawMesh(
-                    meshes.sphere,
-                    p.x, p.y, p.z,
-                    p.size * alpha, p.size * alpha, p.size * alpha,
-                    0f, p.r, p.g, p.b, alpha * 0.92f, 0.35f, 0.10f
-                )
-                ParticleShape.SPARK -> gl.drawMesh(
-                    meshes.spark,
-                    p.x, p.y, p.z,
-                    p.size * alpha * 1.15f, p.size * alpha * 1.4f, p.size * alpha * 1.15f,
-                    rot, p.r, p.g, p.b, alpha, 0.55f, 0.35f
-                )
-                ParticleShape.CONFETTI -> gl.drawMesh(
-                    meshes.bevelBox,
-                    p.x, p.y, p.z,
-                    p.size * 1.4f, p.size * 0.35f, p.size * 0.9f,
-                    rot * 1.4f, p.r, p.g, p.b, alpha, 0.45f, 0.30f
-                )
+        // Frame-rate pacing when FPS cap is active (30 or 60 FPS)
+        val cap = profile.fpsLimit
+        if (cap > 0) {
+            val targetNs = 1_000_000_000L / cap
+            val workNs = System.nanoTime() - now
+            val remainMs = (targetNs - workNs - 1_200_000L) / 1_000_000L
+            if (remainMs in 1..34) {
+                try {
+                    Thread.sleep(remainMs)
+                } catch (_: InterruptedException) {
+                }
             }
         }
     }
@@ -377,22 +502,26 @@ class Kitchen3DRenderer(
             }
             StationType.WALL -> {
                 drawFloorTile(theme, cx, cz, isEven)
-                val (wr, wg, wb) = when (theme) {
-                    WorldTheme.BISTRO -> Triple(0.90f, 0.74f, 0.58f)
-                    WorldTheme.SUSHI_HARBOUR -> Triple(0.24f, 0.30f, 0.44f)
-                    WorldTheme.VOLCANO_GRILL -> Triple(0.40f, 0.28f, 0.28f)
-                    WorldTheme.ZERO_G_DINER -> Triple(0.28f, 0.32f, 0.54f)
-                    WorldTheme.GLACIER_LODGE -> Triple(0.76f, 0.90f, 0.98f)
-                    WorldTheme.CANDY_CASTLE -> Triple(0.98f, 0.74f, 0.86f)
+                var wr = 0.90f; var wg = 0.74f; var wb = 0.58f
+                when (theme) {
+                    WorldTheme.BISTRO -> { wr = 0.90f; wg = 0.74f; wb = 0.58f }
+                    WorldTheme.SUSHI_HARBOUR -> { wr = 0.24f; wg = 0.30f; wb = 0.44f }
+                    WorldTheme.VOLCANO_GRILL -> { wr = 0.40f; wg = 0.28f; wb = 0.28f }
+                    WorldTheme.ZERO_G_DINER -> { wr = 0.28f; wg = 0.32f; wb = 0.54f }
+                    WorldTheme.GLACIER_LODGE -> { wr = 0.76f; wg = 0.90f; wb = 0.98f }
+                    WorldTheme.CANDY_CASTLE -> { wr = 0.98f; wg = 0.74f; wb = 0.86f }
                 }
                 gl.drawMesh(meshes.bevelBox, cx, 0.56f, cz, 1.0f, 1.12f, 1.0f, 0f, wr, wg, wb, 1f, 0.03f, 0.06f)
                 gl.drawMesh(meshes.bevelBox, cx, 1.16f, cz, 1.04f, 0.14f, 1.04f, 0f, wr * 0.80f, wg * 0.80f, wb * 0.80f, 1f, 0.03f, 0.08f)
                 if ((theme == WorldTheme.BISTRO || theme == WorldTheme.CANDY_CASTLE) && cell.z == 0 && cell.x in 2..11) {
                     val isStripeAccent = cell.x % 2 == 0
-                    val (sr, sg, sb) = if (theme == WorldTheme.CANDY_CASTLE) {
-                        if (isStripeAccent) Triple(0.96f, 0.30f, 0.60f) else Triple(0.99f, 0.96f, 0.98f)
+                    val sr: Float; val sg: Float; val sb: Float
+                    if (theme == WorldTheme.CANDY_CASTLE) {
+                        if (isStripeAccent) { sr = 0.96f; sg = 0.30f; sb = 0.60f }
+                        else { sr = 0.99f; sg = 0.96f; sb = 0.98f }
                     } else {
-                        if (isStripeAccent) Triple(0.90f, 0.24f, 0.18f) else Triple(0.98f, 0.94f, 0.86f)
+                        if (isStripeAccent) { sr = 0.90f; sg = 0.24f; sb = 0.18f }
+                        else { sr = 0.98f; sg = 0.94f; sb = 0.86f }
                     }
                     gl.drawMesh(meshes.wedge, cx, 1.24f, cz + 0.58f, 0.98f, 0.28f, 0.42f, 0f, sr, sg, sb, 1f, 0.06f)
                 } else if (theme == WorldTheme.SUSHI_HARBOUR && cell.z == 0 && cell.x % 3 == 1) {
@@ -560,7 +689,7 @@ class Kitchen3DRenderer(
                                 sy = 0.98f,
                                 sz = 0.98f,
                                 emissiveBoost = 0.04f,
-                                materialOverride = { _, _ -> GlbPartStyle(tintR = 0.72f, tintG = 0.64f, tintB = 0.52f, recolorMix = 0.7f) }
+                                materialOverride = dirtyPlateStyleOverride
                             )
                         } else {
                             gl.drawMesh(meshes.plateMesh, cx, 0.86f + i * 0.075f, cz, 0.56f, 0.70f, 0.56f, 0f, 0.70f, 0.62f, 0.50f, 1f, 0.06f)
@@ -602,16 +731,22 @@ class Kitchen3DRenderer(
     }
 
     private fun drawCounterBase(theme: WorldTheme, cx: Float, cz: Float, targetBoost: Float, scaleY: Float = 1.0f) {
-        val (br, bg, bb) = when (theme) {
-            WorldTheme.BISTRO -> Triple(0.80f, 0.32f, 0.22f)
-            WorldTheme.SUSHI_HARBOUR -> Triple(0.24f, 0.48f, 0.56f)
-            WorldTheme.VOLCANO_GRILL -> Triple(0.46f, 0.26f, 0.22f)
-            WorldTheme.ZERO_G_DINER -> Triple(0.28f, 0.36f, 0.66f)
-            WorldTheme.GLACIER_LODGE -> Triple(0.36f, 0.62f, 0.82f)
-            WorldTheme.CANDY_CASTLE -> Triple(0.92f, 0.46f, 0.70f)
+        val br: Float; val bg: Float; val bb: Float
+        when (theme) {
+            WorldTheme.BISTRO -> { br = 0.80f; bg = 0.32f; bb = 0.22f }
+            WorldTheme.SUSHI_HARBOUR -> { br = 0.24f; bg = 0.48f; bb = 0.56f }
+            WorldTheme.VOLCANO_GRILL -> { br = 0.46f; bg = 0.26f; bb = 0.22f }
+            WorldTheme.ZERO_G_DINER -> { br = 0.28f; bg = 0.36f; bb = 0.66f }
+            WorldTheme.GLACIER_LODGE -> { br = 0.36f; bg = 0.62f; bb = 0.82f }
+            WorldTheme.CANDY_CASTLE -> { br = 0.92f; bg = 0.46f; bb = 0.70f }
         }
         val counterGlb = gl.glbModels.stationCounter
         if (counterGlb != null) {
+            curCounterR = br
+            curCounterG = bg
+            curCounterB = bb
+            curCounterRecolor = if (theme == WorldTheme.BISTRO) 0f else 0.86f
+            curCounterTargetBoost = targetBoost
             gl.drawGlbModel(
                 model = counterGlb,
                 tx = cx,
@@ -622,18 +757,7 @@ class Kitchen3DRenderer(
                 sz = 1.0f,
                 emissiveBoost = 0.04f + targetBoost * 0.45f,
                 outlineWidth = 0.008f,
-                materialOverride = { part, _ ->
-                    when (part.name) {
-                        "CabinetDrawerFront" -> GlbPartStyle(
-                            tintR = br,
-                            tintG = bg,
-                            tintB = bb,
-                            recolorMix = if (theme == WorldTheme.BISTRO) 0f else 0.86f
-                        )
-                        "CounterTop" -> if (targetBoost > 0f) GlbPartStyle(emissiveBoost = targetBoost * 0.6f) else null
-                        else -> null
-                    }
-                }
+                materialOverride = counterMaterialOverride
             )
             return
         }
@@ -646,6 +770,8 @@ class Kitchen3DRenderer(
     private fun drawStoveBase(cx: Float, cz: Float, glow: Boolean, targetBoost: Float) {
         val stoveGlb = gl.glbModels.stationStove
         if (stoveGlb != null) {
+            curStoveGlow = glow
+            curStoveTargetBoost = targetBoost
             gl.drawGlbModel(
                 model = stoveGlb,
                 tx = cx,
@@ -656,20 +782,8 @@ class Kitchen3DRenderer(
                 sz = 1.0f,
                 emissiveBoost = 0.04f + targetBoost * 0.4f,
                 outlineWidth = 0.009f,
-                partFilter = { it.name != "CopperPotOnStove" },
-                materialOverride = { part, _ ->
-                    when (part.name) {
-                        "BurnerAndOvenGlow" -> GlbPartStyle(
-                            emissiveBoost = if (glow) 0.55f else -0.02f,
-                            tintR = if (glow) 1.0f else 0.58f,
-                            tintG = if (glow) 0.75f else 0.42f,
-                            tintB = if (glow) 0.45f else 0.36f,
-                            outlineWidth = 0f
-                        )
-                        "StoveCooktop" -> if (targetBoost > 0f) GlbPartStyle(emissiveBoost = targetBoost * 0.5f) else null
-                        else -> null
-                    }
-                }
+                partFilter = stovePartFilter,
+                materialOverride = stoveMaterialOverride
             )
             return
         }
@@ -783,9 +897,7 @@ class Kitchen3DRenderer(
                         rotYDeg = rotY,
                         emissiveBoost = 0.07f,
                         outlineWidth = 0.010f,
-                        materialOverride = if (item.dirty) {
-                            { _, _ -> GlbPartStyle(tintR = 0.72f, tintG = 0.64f, tintB = 0.52f, recolorMix = 0.68f) }
-                        } else null
+                        materialOverride = if (item.dirty) dirtyPlateStyleOverride else null
                     )
                 } else {
                     val pr = if (item.dirty) 0.70f else 0.99f
@@ -892,13 +1004,9 @@ class Kitchen3DRenderer(
         if (glbIngredient != null) {
             val s = 1.04f * scale
             val burntStyle: ((GlbGpuPart, GlbGpuMaterial) -> GlbPartStyle?)? = when {
-                burnt -> { _, _ -> GlbPartStyle(tintR = 0.20f, tintG = 0.17f, tintB = 0.16f, recolorMix = 0.88f) }
-                spec.type == IngredientType.PATTY && !cooked -> { _, _ ->
-                    GlbPartStyle(tintR = 0.96f, tintG = 0.50f, tintB = 0.48f, recolorMix = 0.72f)
-                }
-                spec.type == IngredientType.SHRIMP && !cooked -> { _, _ ->
-                    GlbPartStyle(tintR = 0.74f, tintG = 0.76f, tintB = 0.82f, recolorMix = 0.62f)
-                }
+                burnt -> burntIngredientStyleOverride
+                spec.type == IngredientType.PATTY && !cooked -> rawPattyStyleOverride
+                spec.type == IngredientType.SHRIMP && !cooked -> rawShrimpStyleOverride
                 else -> null
             }
             if (chopped && spec.type != IngredientType.TOMATO) {

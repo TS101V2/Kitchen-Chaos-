@@ -19,122 +19,122 @@
   },
   {
     "file": "assets_pipeline/models/stations/station_counter.glb",
-    "bytes": 164484,
-    "triangles": 2176,
+    "bytes": 124328,
+    "triangles": 2304,
     "parts": 5
   },
   {
     "file": "assets_pipeline/models/stations/station_stove.glb",
-    "bytes": 178992,
-    "triangles": 3728,
+    "bytes": 98128,
+    "triangles": 2164,
     "parts": 6
   },
   {
     "file": "assets_pipeline/models/stations/station_serving_counter.glb",
-    "bytes": 99672,
-    "triangles": 2000,
+    "bytes": 52100,
+    "triangles": 896,
     "parts": 4
   },
   {
     "file": "assets_pipeline/models/environments/env_restaurant_kitchen.glb",
-    "bytes": 664876,
-    "triangles": 21384,
-    "parts": 9
+    "bytes": 693700,
+    "triangles": 22536,
+    "parts": 10
   },
   {
     "file": "assets_pipeline/models/ingredients/ing_tomato_whole.glb",
-    "bytes": 84840,
-    "triangles": 2112,
+    "bytes": 39000,
+    "triangles": 904,
     "parts": 2
   },
   {
     "file": "assets_pipeline/models/ingredients/ing_tomato_sliced.glb",
-    "bytes": 19716,
-    "triangles": 576,
-    "parts": 1
-  },
-  {
-    "file": "assets_pipeline/models/ingredients/ing_tomato_chopped.glb",
-    "bytes": 23860,
-    "triangles": 768,
-    "parts": 1
-  },
-  {
-    "file": "assets_pipeline/models/ingredients/ing_lettuce_whole.glb",
-    "bytes": 50328,
-    "triangles": 1120,
-    "parts": 1
-  },
-  {
-    "file": "assets_pipeline/models/ingredients/ing_onion_whole.glb",
-    "bytes": 38580,
-    "triangles": 368,
-    "parts": 2
-  },
-  {
-    "file": "assets_pipeline/models/ingredients/ing_mushroom_whole.glb",
-    "bytes": 46908,
-    "triangles": 928,
-    "parts": 2
-  },
-  {
-    "file": "assets_pipeline/models/ingredients/ing_carrot_whole.glb",
-    "bytes": 30028,
-    "triangles": 192,
-    "parts": 2
-  },
-  {
-    "file": "assets_pipeline/models/ingredients/ing_cheese_wedge.glb",
-    "bytes": 39968,
+    "bytes": 14300,
     "triangles": 432,
     "parts": 1
   },
   {
-    "file": "assets_pipeline/models/ingredients/ing_fish_fillet.glb",
-    "bytes": 30980,
-    "triangles": 624,
-    "parts": 2
-  },
-  {
-    "file": "assets_pipeline/models/ingredients/ing_shrimp_cooked.glb",
-    "bytes": 41516,
-    "triangles": 312,
+    "file": "assets_pipeline/models/ingredients/ing_tomato_chopped.glb",
+    "bytes": 9892,
+    "triangles": 256,
     "parts": 1
   },
   {
-    "file": "assets_pipeline/models/ingredients/ing_patty_cooked.glb",
-    "bytes": 16440,
+    "file": "assets_pipeline/models/ingredients/ing_lettuce_whole.glb",
+    "bytes": 24268,
+    "triangles": 560,
+    "parts": 1
+  },
+  {
+    "file": "assets_pipeline/models/ingredients/ing_onion_whole.glb",
+    "bytes": 20544,
+    "triangles": 264,
+    "parts": 2
+  },
+  {
+    "file": "assets_pipeline/models/ingredients/ing_mushroom_whole.glb",
+    "bytes": 25372,
+    "triangles": 560,
+    "parts": 2
+  },
+  {
+    "file": "assets_pipeline/models/ingredients/ing_carrot_whole.glb",
+    "bytes": 15404,
+    "triangles": 144,
+    "parts": 2
+  },
+  {
+    "file": "assets_pipeline/models/ingredients/ing_cheese_wedge.glb",
+    "bytes": 18372,
     "triangles": 192,
     "parts": 1
   },
   {
+    "file": "assets_pipeline/models/ingredients/ing_fish_fillet.glb",
+    "bytes": 15164,
+    "triangles": 256,
+    "parts": 2
+  },
+  {
+    "file": "assets_pipeline/models/ingredients/ing_shrimp_cooked.glb",
+    "bytes": 20988,
+    "triangles": 220,
+    "parts": 1
+  },
+  {
+    "file": "assets_pipeline/models/ingredients/ing_patty_cooked.glb",
+    "bytes": 9884,
+    "triangles": 144,
+    "parts": 1
+  },
+  {
     "file": "assets_pipeline/models/ingredients/ing_pepper_whole.glb",
-    "bytes": 45008,
-    "triangles": 896,
+    "bytes": 22264,
+    "triangles": 456,
     "parts": 2
   },
   {
     "file": "assets_pipeline/models/ingredients/ing_egg_fried.glb",
-    "bytes": 26460,
-    "triangles": 1008,
+    "bytes": 17908,
+    "triangles": 640,
     "parts": 2
   },
   {
     "file": "assets_pipeline/models/utensils/utensil_plate_clean.glb",
-    "bytes": 38108,
-    "triangles": 384,
+    "bytes": 19396,
+    "triangles": 264,
     "parts": 1
   },
   {
     "file": "assets_pipeline/models/utensils/utensil_cooking_pot.glb",
-    "bytes": 43040,
-    "triangles": 512,
+    "bytes": 23916,
+    "triangles": 376,
     "parts": 1
   },
   {
     "file": "assets_pipeline/models/utensils/utensil_frying_pan.glb",
-    "bytes": 11596,
-    "triangles": 376,
+    "bytes": 9020,
+    "triangles": 272,
     "parts": 2
   },
   {
