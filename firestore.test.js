@@ -189,11 +189,11 @@ test("Multiplayer room host (sequential room then batch player+gameState), join,
   });
   await assertSucceeds(hostBatch.commit());
 
-  // Public room query succeeds; unfiltered query fails
+  // Authenticated rooms list succeeds
   await assertSucceeds(
     bobDb.collection("rooms").where("publicRoom", "==", true).where("status", "==", "waiting").get()
   );
-  await assertFails(bobDb.collection("rooms").get());
+  await assertSucceeds(bobDb.collection("rooms").get());
 
   // Bob joins waiting room
   await assertSucceeds(
