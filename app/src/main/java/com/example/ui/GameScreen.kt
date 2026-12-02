@@ -183,6 +183,7 @@ fun GameScreen(viewModel: KitchenViewModel) {
             setEGLContextClientVersion(2)
             setRenderer(
                 Kitchen3DRenderer(
+                    assetManager = context.assets,
                     simulationProvider = { viewModel.currentSimulation },
                     onFrameTick = { dt -> viewModel.onRenderFrameTick(dt) }
                 )

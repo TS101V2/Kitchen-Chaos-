@@ -111,6 +111,7 @@ fun WardrobeScreen(viewModel: KitchenViewModel) {
 
     val previewRenderer = remember {
         ChefPreviewRenderer(
+            assetManager = context.assets,
             skinProvider = { ChefSkin.fromId(previewSkinId) },
             outfitProvider = { ChefOutfit.fromId(previewOutfitId) },
             trailProvider = { ChefTrail.fromId(previewTrailId) }

@@ -1,5 +1,6 @@
 package com.example.engine
 
+import android.content.res.AssetManager
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
 import com.example.model.ChefOutfit
@@ -22,6 +23,7 @@ import kotlin.math.sin
 import kotlin.random.Random
 
 class Kitchen3DRenderer(
+    private val assetManager: AssetManager? = null,
     private val simulationProvider: () -> KitchenSimulation?,
     private val onFrameTick: (dt: Float) -> Unit
 ) : GLSurfaceView.Renderer {
@@ -34,7 +36,7 @@ class Kitchen3DRenderer(
     private var animTime = 0f
 
     override fun onSurfaceCreated(unused: GL10?, config: EGLConfig?) {
-        gl.initGl(config)
+        gl.initGl(config, assetManager)
         lastFrameNs = System.nanoTime()
     }
 
@@ -105,7 +107,7 @@ class Kitchen3DRenderer(
 
         for (fi in sim.floorItems) {
             gl.drawMesh(meshes.cylinder, fi.x + 0.03f, 0.015f, fi.z + 0.03f, 0.42f, 0.018f, 0.42f, 0f, 0.06f, 0.05f, 0.05f, 0.30f, 0f, 0f)
-            drawHeldItem(fi.item, fi.x, 0.20f + fi.yOffset, fi.z, fi.rotY, simmering = false)
+            drawHeldItem(fi.item, fi.x, 0.05f + fi.yOffset, fi.z, fi.rotY, simmering = false)
         }
 
         for (chef in sim.chefs) {
@@ -404,35 +406,36 @@ class Kitchen3DRenderer(
             }
             StationType.COUNTER -> {
                 drawFloorTile(theme, cx, cz, isEven)
-                drawCounterBase(theme, cx, cz, targetBoost)
-                if (isTargeted) drawTargetHighlight(cx, 0.80f, cz)
-                cell.item?.let { drawHeldItem(it, cx, 0.92f, cz, 0f, simmering = false) }
+                drawCounterBase(theme, cx, cz, targetBoost, scaleY = 1.0f)
+                val topY = if (gl.glbModels.stationCounter != null) 0.855f else 0.78f
+                if (isTargeted) drawTargetHighlight(cx, topY - 0.02f, cz)
+                cell.item?.let { drawHeldItem(it, cx, topY, cz, 0f, simmering = false) }
             }
             StationType.CRATE -> {
                 drawFloorTile(theme, cx, cz, isEven)
-                drawCounterBase(theme, cx, cz, targetBoost)
+                drawCounterBase(theme, cx, cz, targetBoost, scaleY = 0.91f)
                 gl.drawMesh(meshes.bevelBox, cx, 0.80f, cz, 0.88f, 0.12f, 0.88f, 0f, 0.60f, 0.39f, 0.20f, 1f, targetBoost)
                 gl.drawMesh(meshes.cube, cx, 0.86f, cz, 0.68f, 0.04f, 0.68f, 0f, 0.24f, 0.15f, 0.10f, 1f, 0.02f)
                 val ing = cell.crateIngredient
                 if (ing != null) {
                     val spec = IngredientSpec(ing, ItemPrepState.RAW)
-                    drawIngredientMesh(spec, cx - 0.13f, 0.97f, cz - 0.08f, 0.88f, outline = false)
-                    drawIngredientMesh(spec, cx + 0.14f, 0.97f, cz + 0.06f, 0.88f, outline = false)
-                    drawIngredientMesh(spec, cx, 1.07f, cz, 1.08f, outline = true)
+                    drawIngredientMesh(spec, cx - 0.13f, 0.88f, cz - 0.08f, 0.88f, outline = false)
+                    drawIngredientMesh(spec, cx + 0.14f, 0.88f, cz + 0.06f, 0.88f, outline = false)
+                    drawIngredientMesh(spec, cx, 0.96f, cz, 1.08f, outline = true)
                 }
                 if (isTargeted) drawTargetHighlight(cx, 0.88f, cz)
-                cell.item?.let { drawHeldItem(it, cx, 1.22f, cz, 0f, simmering = false) }
+                cell.item?.let { drawHeldItem(it, cx, 1.12f, cz, 0f, simmering = false) }
             }
             StationType.CHOPPING_BOARD -> {
                 drawFloorTile(theme, cx, cz, isEven)
-                drawCounterBase(theme, cx, cz, targetBoost)
+                drawCounterBase(theme, cx, cz, targetBoost, scaleY = 0.91f)
                 gl.drawMesh(meshes.bevelBox, cx, 0.80f, cz, 0.78f, 0.08f, 0.68f, 0f, 0.88f, 0.68f, 0.42f, 1f, targetBoost, 0.12f)
                 val chopBounce = if (cell.chopProgress > 0f) abs(sin(animTime * 22f)) * 0.22f else 0f
                 val knifeTilt = if (cell.chopProgress > 0f) sin(animTime * 22f) * 16f else 0f
                 gl.drawMesh(meshes.bevelBox, cx + 0.26f, 0.87f + chopBounce, cz - 0.06f, 0.06f, 0.08f, 0.34f, knifeTilt, 0.92f, 0.95f, 0.98f, 1f, 0.12f, 0.45f)
                 gl.drawMesh(meshes.bevelBox, cx + 0.26f, 0.87f + chopBounce, cz + 0.17f, 0.07f, 0.07f, 0.15f, knifeTilt, 0.32f, 0.20f, 0.16f, 1f, 0.02f)
                 if (isTargeted) drawTargetHighlight(cx, 0.86f, cz)
-                cell.item?.let { drawHeldItem(it, cx - 0.06f, 0.95f, cz, 0f, simmering = false) }
+                cell.item?.let { drawHeldItem(it, cx - 0.06f, 0.84f, cz, 0f, simmering = false) }
                 if (cell.chopProgress > 0f) {
                     drawProgressBar3D(cx, 1.50f, cz, cell.chopProgress, 0.20f, 0.88f, 0.38f)
                 }
@@ -441,49 +444,64 @@ class Kitchen3DRenderer(
                 drawFloorTile(theme, cx, cz, isEven)
                 val isSimmering = cell.item?.contents?.isNotEmpty() == true && !cell.onFire
                 drawStoveBase(cx, cz, glow = isSimmering, targetBoost = targetBoost)
-                if (isTargeted) drawTargetHighlight(cx, 0.82f, cz)
-                cell.item?.let { drawHeldItem(it, cx, 0.92f, cz, 0f, simmering = isSimmering) }
+                val topY = if (gl.glbModels.stationStove != null) 0.87f else 0.80f
+                if (isTargeted) drawTargetHighlight(cx, topY - 0.02f, cz)
+                cell.item?.let { drawHeldItem(it, cx, topY, cz, 0f, simmering = isSimmering) }
                 drawCookAndFireIndicators(cell, cx, cz)
             }
             StationType.GRILL_PAN -> {
                 drawFloorTile(theme, cx, cz, isEven)
                 val isSizzling = cell.item?.contents?.isNotEmpty() == true && !cell.onFire
                 drawStoveBase(cx, cz, glow = isSizzling, targetBoost = targetBoost)
-                gl.drawMesh(meshes.bevelBox, cx, 0.79f, cz, 0.84f, 0.05f, 0.84f, 0f, 0.26f, 0.26f, 0.28f, 1f, 0.04f, 0.30f)
-                if (isTargeted) drawTargetHighlight(cx, 0.83f, cz)
-                cell.item?.let { drawHeldItem(it, cx, 0.92f, cz, 0f, simmering = isSizzling) }
+                val topY = if (gl.glbModels.stationStove != null) 0.88f else 0.82f
+                gl.drawMesh(meshes.bevelBox, cx, topY - 0.02f, cz, 0.82f, 0.045f, 0.82f, 0f, 0.24f, 0.25f, 0.28f, 1f, 0.04f, 0.32f)
+                if (isTargeted) drawTargetHighlight(cx, topY, cz)
+                cell.item?.let { drawHeldItem(it, cx, topY, cz, 0f, simmering = isSizzling) }
                 drawCookAndFireIndicators(cell, cx, cz)
             }
             StationType.OVEN -> {
                 drawFloorTile(theme, cx, cz, isEven)
-                drawCounterBase(theme, cx, cz, targetBoost)
+                drawCounterBase(theme, cx, cz, targetBoost, scaleY = 0.91f)
                 gl.drawMesh(meshes.bevelBox, cx, 0.98f, cz, 0.92f, 0.44f, 0.88f, 0f, 0.80f, 0.38f, 0.24f, 1f, targetBoost)
                 gl.drawMesh(meshes.dome, cx, 1.18f, cz, 0.82f, 0.42f, 0.78f, 0f, 0.72f, 0.32f, 0.20f, 1f, targetBoost)
                 gl.drawMesh(meshes.cylinder, cx - 0.26f, 1.42f, cz - 0.22f, 0.22f, 0.38f, 0.22f, 0f, 0.46f, 0.28f, 0.24f, 1f, 0.02f)
                 val flicker = 0.52f + 0.22f * sin(animTime * 15f)
                 gl.drawMesh(meshes.bevelBox, cx, 0.92f, cz + 0.42f, 0.50f, 0.26f, 0.08f, 0f, 1.0f, 0.54f, 0.14f, 1f, flicker)
                 if (isTargeted) drawTargetHighlight(cx, 1.32f, cz)
-                cell.item?.let { drawHeldItem(it, cx, 1.40f, cz, 0f, simmering = cell.cookProgress > 0f) }
+                cell.item?.let { drawHeldItem(it, cx, 1.34f, cz, 0f, simmering = cell.cookProgress > 0f) }
                 drawCookAndFireIndicators(cell, cx, cz)
             }
             StationType.RICE_STEAMER -> {
                 drawFloorTile(theme, cx, cz, isEven)
-                drawCounterBase(theme, cx, cz, targetBoost)
+                drawCounterBase(theme, cx, cz, targetBoost, scaleY = 0.91f)
                 gl.drawMesh(meshes.cylinder, cx, 0.91f, cz, 0.72f, 0.24f, 0.72f, 0f, 0.88f, 0.74f, 0.44f, 1f, targetBoost)
                 gl.drawMesh(meshes.cylinder, cx, 1.07f, cz, 0.68f, 0.16f, 0.68f, 0f, 0.92f, 0.78f, 0.48f, 1f, targetBoost)
                 gl.drawMesh(meshes.torus, cx, 1.12f, cz, 0.68f, 0.09f, 0.68f, 0f, 0.66f, 0.48f, 0.26f, 1f, 0.04f)
                 if (isTargeted) drawTargetHighlight(cx, 1.18f, cz)
-                cell.item?.let { drawHeldItem(it, cx, 1.24f, cz, 0f, simmering = cell.cookProgress > 0f) }
+                cell.item?.let { drawHeldItem(it, cx, 1.15f, cz, 0f, simmering = cell.cookProgress > 0f) }
                 drawCookAndFireIndicators(cell, cx, cz)
             }
             StationType.PLATE_STACK -> {
                 drawFloorTile(theme, cx, cz, isEven)
-                drawCounterBase(theme, cx, cz, targetBoost)
+                drawCounterBase(theme, cx, cz, targetBoost, scaleY = 0.91f)
                 if (isTargeted) drawTargetHighlight(cx, 0.80f, cz)
                 val count = cell.cleanPlatesAvailable.coerceIn(0, 4)
+                val plateGlb = gl.glbModels.utensilPlate
                 for (i in 0 until count) {
                     val isTop = (i == count - 1)
-                    if (isTop) {
+                    if (plateGlb != null) {
+                        gl.drawGlbModel(
+                            model = plateGlb,
+                            tx = cx,
+                            ty = 0.775f + i * 0.072f,
+                            tz = cz,
+                            sx = 1.08f,
+                            sy = 1.08f,
+                            sz = 1.08f,
+                            emissiveBoost = if (isTop) 0.08f else 0.05f,
+                            outlineWidth = if (isTop) 0.009f else 0f
+                        )
+                    } else if (isTop) {
                         gl.drawOutlinedMesh(meshes.plateMesh, cx, 0.82f + i * 0.075f, cz, 0.60f, 0.72f, 0.60f, 0f, 0.99f, 0.99f, 0.99f, 1f, 0.10f, 0.011f, 0.36f)
                     } else {
                         gl.drawMesh(meshes.plateMesh, cx, 0.82f + i * 0.075f, cz, 0.60f, 0.72f, 0.60f, 0f, 0.95f, 0.95f, 0.96f, 1f, 0.08f, 0.35f)
@@ -492,25 +510,61 @@ class Kitchen3DRenderer(
             }
             StationType.SERVING_WINDOW -> {
                 drawFloorTile(theme, cx, cz, isEven)
-                gl.drawMesh(meshes.bevelBox, cx, 0.37f, cz, 0.98f, 0.74f, 0.98f, 0f, 0.98f, 0.72f, 0.18f, 1f, 0.12f + targetBoost)
-                gl.drawMesh(meshes.bevelBox, cx, 0.76f, cz, 0.88f, 0.06f, 0.76f, 0f, 0.28f, 0.28f, 0.34f, 1f, 0.04f)
-                val beltOff = ((animTime * 0.85f) % 0.34f)
-                for (i in -1..1) {
-                    val bx = cx + (i * 0.34f + beltOff).coerceIn(-0.36f, 0.36f)
-                    gl.drawMesh(meshes.cube, bx, 0.80f, cz, 0.09f, 0.03f, 0.62f, 0f, 0.98f, 0.84f, 0.26f, 1f, 0.35f)
+                val servingGlb = gl.glbModels.stationServing
+                if (servingGlb != null) {
+                    gl.drawGlbModel(
+                        model = servingGlb,
+                        tx = cx,
+                        ty = 0f,
+                        tz = cz,
+                        sx = 1.0f,
+                        sy = 1.0f,
+                        sz = 1.0f,
+                        emissiveBoost = 0.06f + targetBoost * 0.5f,
+                        outlineWidth = 0.009f
+                    )
+                    val beltOff = ((animTime * 0.85f) % 0.34f)
+                    for (i in -1..1) {
+                        val bx = cx + (i * 0.34f + beltOff).coerceIn(-0.36f, 0.36f)
+                        gl.drawMesh(meshes.cube, bx, 0.865f, cz + 0.06f, 0.08f, 0.025f, 0.52f, 0f, 0.98f, 0.84f, 0.26f, 1f, 0.35f)
+                    }
+                    if (isTargeted) drawTargetHighlight(cx, 0.88f, cz)
+                } else {
+                    gl.drawMesh(meshes.bevelBox, cx, 0.37f, cz, 0.98f, 0.74f, 0.98f, 0f, 0.98f, 0.72f, 0.18f, 1f, 0.12f + targetBoost)
+                    gl.drawMesh(meshes.bevelBox, cx, 0.76f, cz, 0.88f, 0.06f, 0.76f, 0f, 0.28f, 0.28f, 0.34f, 1f, 0.04f)
+                    val beltOff = ((animTime * 0.85f) % 0.34f)
+                    for (i in -1..1) {
+                        val bx = cx + (i * 0.34f + beltOff).coerceIn(-0.36f, 0.36f)
+                        gl.drawMesh(meshes.cube, bx, 0.80f, cz, 0.09f, 0.03f, 0.62f, 0f, 0.98f, 0.84f, 0.26f, 1f, 0.35f)
+                    }
+                    gl.drawOutlinedMesh(meshes.cone, cx + 0.30f, 0.88f, cz + 0.24f, 0.24f, 0.16f, 0.24f, 0f, 1.0f, 0.86f, 0.22f, 1f, 0.26f, 0.012f)
+                    if (isTargeted) drawTargetHighlight(cx, 0.82f, cz)
                 }
-                gl.drawOutlinedMesh(meshes.cone, cx + 0.30f, 0.88f, cz + 0.24f, 0.24f, 0.16f, 0.24f, 0f, 1.0f, 0.86f, 0.22f, 1f, 0.26f, 0.012f)
-                if (isTargeted) drawTargetHighlight(cx, 0.82f, cz)
             }
             StationType.SINK -> {
                 drawFloorTile(theme, cx, cz, isEven)
-                drawCounterBase(theme, cx, cz, targetBoost)
+                drawCounterBase(theme, cx, cz, targetBoost, scaleY = 0.91f)
                 gl.drawMesh(meshes.bevelBox, cx, 0.79f, cz, 0.78f, 0.08f, 0.72f, 0f, 0.28f, 0.80f, 1.0f, 1f, 0.22f, 0.45f)
                 gl.drawMesh(meshes.cylinder, cx, 0.98f, cz - 0.32f, 0.10f, 0.34f, 0.10f, 0f, 0.88f, 0.90f, 0.94f, 1f, 0.14f, 0.45f)
                 gl.drawMesh(meshes.cylinder, cx, 1.14f, cz - 0.22f, 0.09f, 0.09f, 0.22f, 0f, 0.88f, 0.90f, 0.94f, 1f, 0.14f, 0.45f)
                 if (cell.dirtyPlatesWaiting > 0) {
+                    val plateGlb = gl.glbModels.utensilPlate
                     for (i in 0 until cell.dirtyPlatesWaiting.coerceAtMost(3)) {
-                        gl.drawMesh(meshes.plateMesh, cx, 0.86f + i * 0.075f, cz, 0.56f, 0.70f, 0.56f, 0f, 0.70f, 0.62f, 0.50f, 1f, 0.06f)
+                        if (plateGlb != null) {
+                            gl.drawGlbModel(
+                                model = plateGlb,
+                                tx = cx,
+                                ty = 0.825f + i * 0.068f,
+                                tz = cz,
+                                sx = 0.98f,
+                                sy = 0.98f,
+                                sz = 0.98f,
+                                emissiveBoost = 0.04f,
+                                materialOverride = { _, _ -> GlbPartStyle(tintR = 0.72f, tintG = 0.64f, tintB = 0.52f, recolorMix = 0.7f) }
+                            )
+                        } else {
+                            gl.drawMesh(meshes.plateMesh, cx, 0.86f + i * 0.075f, cz, 0.56f, 0.70f, 0.56f, 0f, 0.70f, 0.62f, 0.50f, 1f, 0.06f)
+                        }
                     }
                 }
                 if (isTargeted) drawTargetHighlight(cx, 0.84f, cz)
@@ -527,9 +581,9 @@ class Kitchen3DRenderer(
             }
             StationType.EXTINGUISHER -> {
                 drawFloorTile(theme, cx, cz, isEven)
-                drawCounterBase(theme, cx, cz, targetBoost)
+                drawCounterBase(theme, cx, cz, targetBoost, scaleY = 0.91f)
                 if (isTargeted) drawTargetHighlight(cx, 0.80f, cz)
-                cell.item?.let { drawHeldItem(it, cx, 1.0f, cz, 0f, simmering = false) }
+                cell.item?.let { drawHeldItem(it, cx, 0.80f, cz, 0f, simmering = false) }
             }
         }
     }
@@ -544,25 +598,81 @@ class Kitchen3DRenderer(
         val r = ((hex shr 16) and 0xFF) / 255f
         val g = ((hex shr 8) and 0xFF) / 255f
         val b = (hex and 0xFF) / 255f
-        gl.drawMesh(meshes.bevelBox, cx, -0.05f, cz, 0.95f, 0.10f, 0.95f, 0f, r, g, b, 1f, 0.04f, 0.16f)
+        gl.drawMesh(meshes.bevelBox, cx, -0.05f, cz, 0.94f, 0.105f, 0.94f, 0f, r, g, b, 1f, 0.045f, 0.18f)
     }
 
-    private fun drawCounterBase(theme: WorldTheme, cx: Float, cz: Float, targetBoost: Float) {
+    private fun drawCounterBase(theme: WorldTheme, cx: Float, cz: Float, targetBoost: Float, scaleY: Float = 1.0f) {
         val (br, bg, bb) = when (theme) {
-            WorldTheme.BISTRO -> Triple(0.68f, 0.44f, 0.26f)
-            WorldTheme.SUSHI_HARBOUR -> Triple(0.38f, 0.30f, 0.26f)
-            WorldTheme.VOLCANO_GRILL -> Triple(0.42f, 0.30f, 0.26f)
-            WorldTheme.ZERO_G_DINER -> Triple(0.32f, 0.38f, 0.58f)
-            WorldTheme.GLACIER_LODGE -> Triple(0.42f, 0.60f, 0.76f)
-            WorldTheme.CANDY_CASTLE -> Triple(0.92f, 0.52f, 0.72f)
+            WorldTheme.BISTRO -> Triple(0.80f, 0.32f, 0.22f)
+            WorldTheme.SUSHI_HARBOUR -> Triple(0.24f, 0.48f, 0.56f)
+            WorldTheme.VOLCANO_GRILL -> Triple(0.46f, 0.26f, 0.22f)
+            WorldTheme.ZERO_G_DINER -> Triple(0.28f, 0.36f, 0.66f)
+            WorldTheme.GLACIER_LODGE -> Triple(0.36f, 0.62f, 0.82f)
+            WorldTheme.CANDY_CASTLE -> Triple(0.92f, 0.46f, 0.70f)
         }
-        gl.drawMesh(meshes.bevelBox, cx, 0.34f, cz, 0.96f, 0.68f, 0.96f, 0f, br, bg, bb, 1f, 0.03f + targetBoost * 0.5f, 0.12f)
-        gl.drawMesh(meshes.bevelBox, cx, 0.32f, cz + 0.46f, 0.72f, 0.44f, 0.06f, 0f, br * 0.84f, bg * 0.84f, bb * 0.84f, 1f, 0.02f, 0.10f)
-        gl.drawMesh(meshes.sphere, cx + 0.18f, 0.34f, cz + 0.50f, 0.08f, 0.08f, 0.08f, 0f, 0.98f, 0.82f, 0.28f, 1f, 0.16f, 0.45f)
-        gl.drawMesh(meshes.bevelBox, cx, 0.72f, cz, 1.02f, 0.10f, 1.02f, 0f, 0.96f, 0.92f, 0.85f, 1f, 0.05f + targetBoost, 0.28f)
+        val counterGlb = gl.glbModels.stationCounter
+        if (counterGlb != null) {
+            gl.drawGlbModel(
+                model = counterGlb,
+                tx = cx,
+                ty = 0f,
+                tz = cz,
+                sx = 1.0f,
+                sy = scaleY,
+                sz = 1.0f,
+                emissiveBoost = 0.04f + targetBoost * 0.45f,
+                outlineWidth = 0.008f,
+                materialOverride = { part, _ ->
+                    when (part.name) {
+                        "CabinetDrawerFront" -> GlbPartStyle(
+                            tintR = br,
+                            tintG = bg,
+                            tintB = bb,
+                            recolorMix = if (theme == WorldTheme.BISTRO) 0f else 0.86f
+                        )
+                        "CounterTop" -> if (targetBoost > 0f) GlbPartStyle(emissiveBoost = targetBoost * 0.6f) else null
+                        else -> null
+                    }
+                }
+            )
+            return
+        }
+        gl.drawMesh(meshes.bevelBox, cx, 0.34f * scaleY, cz, 0.96f, 0.68f * scaleY, 0.96f, 0f, br, bg, bb, 1f, 0.03f + targetBoost * 0.5f, 0.12f)
+        gl.drawMesh(meshes.bevelBox, cx, 0.32f * scaleY, cz + 0.46f, 0.72f, 0.44f * scaleY, 0.06f, 0f, br * 0.84f, bg * 0.84f, bb * 0.84f, 1f, 0.02f, 0.10f)
+        gl.drawMesh(meshes.sphere, cx + 0.18f, 0.34f * scaleY, cz + 0.50f, 0.08f, 0.08f, 0.08f, 0f, 0.98f, 0.82f, 0.28f, 1f, 0.16f, 0.45f)
+        gl.drawMesh(meshes.bevelBox, cx, 0.72f * scaleY, cz, 1.02f, 0.10f * scaleY, 1.02f, 0f, 0.96f, 0.92f, 0.85f, 1f, 0.05f + targetBoost, 0.28f)
     }
 
     private fun drawStoveBase(cx: Float, cz: Float, glow: Boolean, targetBoost: Float) {
+        val stoveGlb = gl.glbModels.stationStove
+        if (stoveGlb != null) {
+            gl.drawGlbModel(
+                model = stoveGlb,
+                tx = cx,
+                ty = 0f,
+                tz = cz,
+                sx = 1.0f,
+                sy = 1.0f,
+                sz = 1.0f,
+                emissiveBoost = 0.04f + targetBoost * 0.4f,
+                outlineWidth = 0.009f,
+                partFilter = { it.name != "CopperPotOnStove" },
+                materialOverride = { part, _ ->
+                    when (part.name) {
+                        "BurnerAndOvenGlow" -> GlbPartStyle(
+                            emissiveBoost = if (glow) 0.55f else -0.02f,
+                            tintR = if (glow) 1.0f else 0.58f,
+                            tintG = if (glow) 0.75f else 0.42f,
+                            tintB = if (glow) 0.45f else 0.36f,
+                            outlineWidth = 0f
+                        )
+                        "StoveCooktop" -> if (targetBoost > 0f) GlbPartStyle(emissiveBoost = targetBoost * 0.5f) else null
+                        else -> null
+                    }
+                }
+            )
+            return
+        }
         gl.drawMesh(meshes.bevelBox, cx, 0.35f, cz, 0.96f, 0.70f, 0.96f, 0f, 0.82f, 0.22f, 0.18f, 1f, 0.04f + targetBoost * 0.4f, 0.20f)
         gl.drawMesh(meshes.bevelBox, cx, 0.73f, cz, 1.02f, 0.10f, 1.02f, 0f, 0.32f, 0.34f, 0.40f, 1f, 0.04f + targetBoost, 0.36f)
         val gr = if (glow) 1.0f else 0.55f
@@ -595,44 +705,94 @@ class Kitchen3DRenderer(
     private fun drawHeldItem(item: HeldItem, x: Float, y: Float, z: Float, rotY: Float, simmering: Boolean) {
         when (item.kind) {
             ItemKind.EXTINGUISHER -> {
-                gl.drawOutlinedMesh(meshes.cylinder, x, y + 0.12f, z, 0.28f, 0.52f, 0.28f, rotY, 0.94f, 0.20f, 0.18f, 1f, 0.10f, 0.012f)
-                gl.drawMesh(meshes.cone, x + 0.14f, y + 0.34f, z, 0.14f, 0.22f, 0.14f, rotY + 90f, 0.26f, 0.26f, 0.30f, 1f, 0.04f)
-                gl.drawMesh(meshes.cube, x, y + 0.42f, z, 0.16f, 0.08f, 0.10f, rotY, 0.28f, 0.28f, 0.30f, 1f, 0.04f)
+                gl.drawOutlinedMesh(meshes.cylinder, x, y + 0.26f, z, 0.28f, 0.52f, 0.28f, rotY, 0.94f, 0.20f, 0.18f, 1f, 0.10f, 0.012f)
+                gl.drawMesh(meshes.cone, x + 0.14f, y + 0.48f, z, 0.14f, 0.22f, 0.14f, rotY + 90f, 0.26f, 0.26f, 0.30f, 1f, 0.04f)
+                gl.drawMesh(meshes.cube, x, y + 0.56f, z, 0.16f, 0.08f, 0.10f, rotY, 0.28f, 0.28f, 0.30f, 1f, 0.04f)
             }
             ItemKind.POT -> {
                 val jiggle = if (simmering) sin(animTime * 28f) * 0.012f else 0f
-                gl.drawOutlinedMesh(meshes.cylinder, x, y + 0.09f + abs(jiggle), z, 0.54f, 0.34f, 0.54f, rotY, 0.84f, 0.48f, 0.26f, 1f, 0.08f, 0.012f)
-                gl.drawMesh(meshes.torus, x, y + 0.26f + abs(jiggle), z, 0.52f, 0.10f, 0.52f, rotY, 0.92f, 0.92f, 0.94f, 1f, 0.08f, 0.45f)
-                // Side ear capsule handles
-                gl.drawMesh(meshes.capsule, x - 0.30f, y + 0.18f, z, 0.14f, 0.12f, 0.24f, rotY + 90f, 0.28f, 0.26f, 0.28f, 1f, 0.04f)
-                gl.drawMesh(meshes.capsule, x + 0.30f, y + 0.18f, z, 0.14f, 0.12f, 0.24f, rotY + 90f, 0.28f, 0.26f, 0.28f, 1f, 0.04f)
+                val potGlb = gl.glbModels.utensilPot
+                if (potGlb != null) {
+                    gl.drawGlbModel(
+                        model = potGlb,
+                        tx = x,
+                        ty = y + abs(jiggle),
+                        tz = z,
+                        sx = 1.12f,
+                        sy = 1.12f,
+                        sz = 1.12f,
+                        rotYDeg = rotY,
+                        emissiveBoost = 0.07f,
+                        outlineWidth = 0.010f
+                    )
+                } else {
+                    gl.drawOutlinedMesh(meshes.cylinder, x, y + 0.16f + abs(jiggle), z, 0.54f, 0.34f, 0.54f, rotY, 0.84f, 0.48f, 0.26f, 1f, 0.08f, 0.012f)
+                    gl.drawMesh(meshes.torus, x, y + 0.33f + abs(jiggle), z, 0.52f, 0.10f, 0.52f, rotY, 0.92f, 0.92f, 0.94f, 1f, 0.08f, 0.45f)
+                    gl.drawMesh(meshes.capsule, x - 0.30f, y + 0.24f, z, 0.14f, 0.12f, 0.24f, rotY + 90f, 0.28f, 0.26f, 0.28f, 1f, 0.04f)
+                    gl.drawMesh(meshes.capsule, x + 0.30f, y + 0.24f, z, 0.14f, 0.12f, 0.24f, rotY + 90f, 0.28f, 0.26f, 0.28f, 1f, 0.04f)
+                }
                 if (item.contents.isNotEmpty()) {
                     val first = item.contents.first()
                     val sr = if (first.state == ItemPrepState.BURNT) 0.18f else first.type.r
                     val sg = if (first.state == ItemPrepState.BURNT) 0.14f else first.type.g
                     val sb = if (first.state == ItemPrepState.BURNT) 0.14f else first.type.b
-                    gl.drawMesh(meshes.cylinder, x, y + 0.23f, z, 0.45f, 0.08f, 0.45f, rotY, sr, sg, sb, 1f, 0.22f, 0.42f)
+                    gl.drawMesh(meshes.cylinder, x, y + 0.24f + abs(jiggle), z, 0.44f, 0.07f, 0.44f, rotY, sr, sg, sb, 1f, 0.24f, 0.42f)
                     if (simmering && first.state != ItemPrepState.BURNT) {
                         val b1 = ((animTime * 2.2f) % 1f) * 0.08f
                         val b2 = (((animTime * 2.2f) + 0.5f) % 1f) * 0.08f
-                        gl.drawMesh(meshes.sphere, x - 0.10f, y + 0.27f + b1, z + 0.06f, 0.09f, 0.07f, 0.09f, 0f, 1f, 0.95f, 0.85f, 0.88f, 0.30f)
-                        gl.drawMesh(meshes.sphere, x + 0.11f, y + 0.27f + b2, z - 0.07f, 0.07f, 0.06f, 0.07f, 0f, 1f, 0.95f, 0.85f, 0.88f, 0.30f)
+                        gl.drawMesh(meshes.sphere, x - 0.10f, y + 0.29f + b1, z + 0.06f, 0.09f, 0.07f, 0.09f, 0f, 1f, 0.95f, 0.85f, 0.88f, 0.30f)
+                        gl.drawMesh(meshes.sphere, x + 0.11f, y + 0.29f + b2, z - 0.07f, 0.07f, 0.06f, 0.07f, 0f, 1f, 0.95f, 0.85f, 0.88f, 0.30f)
                     }
                 }
             }
             ItemKind.PAN -> {
                 val sizzle = if (simmering) sin(animTime * 34f) * 0.015f else 0f
-                gl.drawOutlinedMesh(meshes.cylinder, x, y, z, 0.56f, 0.13f, 0.56f, rotY, 0.28f, 0.30f, 0.35f, 1f, 0.06f, 0.012f)
-                gl.drawMesh(meshes.capsule, x + 0.38f, y + 0.03f, z, 0.38f, 0.12f, 0.16f, rotY, 0.26f, 0.26f, 0.30f, 1f, 0.04f)
+                val panGlb = gl.glbModels.utensilPan
+                if (panGlb != null) {
+                    gl.drawGlbModel(
+                        model = panGlb,
+                        tx = x,
+                        ty = y,
+                        tz = z,
+                        sx = 1.12f,
+                        sy = 1.12f,
+                        sz = 1.12f,
+                        rotYDeg = rotY - 90f,
+                        emissiveBoost = 0.06f,
+                        outlineWidth = 0.010f
+                    )
+                } else {
+                    gl.drawOutlinedMesh(meshes.cylinder, x, y + 0.07f, z, 0.56f, 0.13f, 0.56f, rotY, 0.28f, 0.30f, 0.35f, 1f, 0.06f, 0.012f)
+                    gl.drawMesh(meshes.capsule, x + 0.38f, y + 0.10f, z, 0.38f, 0.12f, 0.16f, rotY, 0.26f, 0.26f, 0.30f, 1f, 0.04f)
+                }
                 item.contents.firstOrNull()?.let {
-                    drawIngredientMesh(it, x + sizzle, y + 0.11f + abs(sizzle), z, 0.95f, outline = true)
+                    drawIngredientMesh(it, x + sizzle, y + 0.04f + abs(sizzle), z, 0.95f, outline = true)
                 }
             }
             ItemKind.PLATE -> {
-                val pr = if (item.dirty) 0.70f else 0.99f
-                val pg = if (item.dirty) 0.62f else 0.99f
-                val pb = if (item.dirty) 0.50f else 0.99f
-                gl.drawOutlinedMesh(meshes.plateMesh, x, y - 0.02f, z, 0.64f, 0.78f, 0.64f, rotY, pr, pg, pb, 1f, 0.10f, 0.011f, 0.40f)
+                val plateGlb = gl.glbModels.utensilPlate
+                if (plateGlb != null) {
+                    gl.drawGlbModel(
+                        model = plateGlb,
+                        tx = x,
+                        ty = y,
+                        tz = z,
+                        sx = 1.14f,
+                        sy = 1.14f,
+                        sz = 1.14f,
+                        rotYDeg = rotY,
+                        emissiveBoost = 0.07f,
+                        outlineWidth = 0.010f,
+                        materialOverride = if (item.dirty) {
+                            { _, _ -> GlbPartStyle(tintR = 0.72f, tintG = 0.64f, tintB = 0.52f, recolorMix = 0.68f) }
+                        } else null
+                    )
+                } else {
+                    val pr = if (item.dirty) 0.70f else 0.99f
+                    val pg = if (item.dirty) 0.62f else 0.99f
+                    val pb = if (item.dirty) 0.50f else 0.99f
+                    gl.drawOutlinedMesh(meshes.plateMesh, x, y + 0.04f, z, 0.64f, 0.78f, 0.64f, rotY, pr, pg, pb, 1f, 0.10f, 0.011f, 0.40f)
+                }
                 drawPlatedContents(item, x, y + 0.04f, z)
             }
             ItemKind.INGREDIENT -> {
@@ -717,14 +877,84 @@ class Kitchen3DRenderer(
         val sy = (if (chopped) 0.12f else 0.25f) * scale
         val sx = 0.34f * scale
 
+        val glbIngredient: GlbGpuModel? = when (spec.type) {
+            IngredientType.TOMATO -> if (chopped) gl.glbModels.ingTomatoSliced else gl.glbModels.ingTomatoWhole
+            IngredientType.LETTUCE -> gl.glbModels.ingLettuceWhole
+            IngredientType.ONION -> gl.glbModels.ingOnionWhole
+            IngredientType.MUSHROOM -> gl.glbModels.ingMushroomWhole
+            IngredientType.CHEESE -> gl.glbModels.ingCheeseWedge
+            IngredientType.FISH -> gl.glbModels.ingFishFillet
+            IngredientType.SHRIMP -> gl.glbModels.ingShrimpCooked
+            IngredientType.PATTY -> gl.glbModels.ingPattyCooked
+            else -> null
+        }
+
+        if (glbIngredient != null) {
+            val s = 1.04f * scale
+            val burntStyle: ((GlbGpuPart, GlbGpuMaterial) -> GlbPartStyle?)? = when {
+                burnt -> { _, _ -> GlbPartStyle(tintR = 0.20f, tintG = 0.17f, tintB = 0.16f, recolorMix = 0.88f) }
+                spec.type == IngredientType.PATTY && !cooked -> { _, _ ->
+                    GlbPartStyle(tintR = 0.96f, tintG = 0.50f, tintB = 0.48f, recolorMix = 0.72f)
+                }
+                spec.type == IngredientType.SHRIMP && !cooked -> { _, _ ->
+                    GlbPartStyle(tintR = 0.74f, tintG = 0.76f, tintB = 0.82f, recolorMix = 0.62f)
+                }
+                else -> null
+            }
+            if (chopped && spec.type != IngredientType.TOMATO) {
+                gl.drawGlbModel(
+                    model = glbIngredient,
+                    tx = x - 0.07f * scale,
+                    ty = y,
+                    tz = z - 0.03f * scale,
+                    sx = s * 0.68f,
+                    sy = s * 0.54f,
+                    sz = s * 0.68f,
+                    rotYDeg = 18f,
+                    emissiveBoost = 0.06f,
+                    outlineWidth = if (outline) 0.008f else 0f,
+                    materialOverride = burntStyle
+                )
+                gl.drawGlbModel(
+                    model = glbIngredient,
+                    tx = x + 0.08f * scale,
+                    ty = y + 0.02f * scale,
+                    tz = z + 0.04f * scale,
+                    sx = s * 0.64f,
+                    sy = s * 0.54f,
+                    sz = s * 0.64f,
+                    rotYDeg = -28f,
+                    emissiveBoost = 0.06f,
+                    outlineWidth = if (outline) 0.008f else 0f,
+                    materialOverride = burntStyle
+                )
+            } else {
+                gl.drawGlbModel(
+                    model = glbIngredient,
+                    tx = x,
+                    ty = y,
+                    tz = z,
+                    sx = s,
+                    sy = s,
+                    sz = s,
+                    rotYDeg = if (spec.type == IngredientType.CHEESE) 20f else 0f,
+                    emissiveBoost = 0.06f,
+                    outlineWidth = if (outline) 0.009f else 0f,
+                    materialOverride = burntStyle
+                )
+            }
+            return
+        }
+
+        val pyOffset = 0.11f * scale
         fun drawPart(mesh: Mesh3D, px: Float, py: Float, pz: Float, w: Float, h: Float, d: Float, pr: Float, pg: Float, pb: Float, rotY: Float = 0f) {
-            if (outline) gl.drawOutlinedMesh(mesh, px, py, pz, w, h, d, rotY, pr, pg, pb, 1f, 0.08f, 0.011f)
-            else gl.drawMesh(mesh, px, py, pz, w, h, d, rotY, pr, pg, pb, 1f, 0.08f, 0.30f)
+            if (outline) gl.drawOutlinedMesh(mesh, px, py + pyOffset, pz, w, h, d, rotY, pr, pg, pb, 1f, 0.08f, 0.011f)
+            else gl.drawMesh(mesh, px, py + pyOffset, pz, w, h, d, rotY, pr, pg, pb, 1f, 0.08f, 0.30f)
         }
 
         if (burnt) {
             drawPart(meshes.sphere, x, y, z, sx * 0.95f, sy * 0.72f, sx * 0.95f, r, g, b)
-            gl.drawMesh(meshes.sphere, x + sx * 0.14f, y + sy * 0.32f, z, sx * 0.36f, sy * 0.36f, sx * 0.36f, 0f, 0.28f, 0.22f, 0.20f, 0.85f, 0.04f)
+            gl.drawMesh(meshes.sphere, x + sx * 0.14f, y + pyOffset + sy * 0.32f, z, sx * 0.36f, sy * 0.36f, sx * 0.36f, 0f, 0.28f, 0.22f, 0.20f, 0.85f, 0.04f)
             return
         }
 
@@ -834,6 +1064,7 @@ class Kitchen3DRenderer(
  * Shares StudioGlContext + hat/body drawer with Kitchen3DRenderer (no duplicated GL shader code).
  */
 class ChefPreviewRenderer(
+    private val assetManager: AssetManager? = null,
     private val skinProvider: () -> ChefSkin,
     private val outfitProvider: () -> ChefOutfit = { ChefOutfit.CLASSIC_APRON },
     private val trailProvider: () -> ChefTrail = { ChefTrail.FLOUR_DUST }
@@ -849,7 +1080,7 @@ class ChefPreviewRenderer(
     private var animTime = 0f
 
     override fun onSurfaceCreated(unused: GL10?, config: EGLConfig?) {
-        gl.initGl(config)
+        gl.initGl(config, assetManager)
     }
 
     override fun onSurfaceChanged(unused: GL10?, width: Int, height: Int) {

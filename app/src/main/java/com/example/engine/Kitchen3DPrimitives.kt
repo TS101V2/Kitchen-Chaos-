@@ -80,53 +80,77 @@ object Kitchen3DPrimitives {
         uniform mat4 uModelMatrix;
         attribute vec4 aPosition;
         attribute vec3 aNormal;
+        attribute vec2 aTexCoord;
         varying vec3 vNormal;
         varying vec3 vWorldPos;
+        varying vec2 vTexCoord;
         void main() {
             gl_Position = uMVPMatrix * aPosition;
             vWorldPos = (uModelMatrix * aPosition).xyz;
             vNormal = normalize((uModelMatrix * vec4(aNormal, 0.0)).xyz);
+            vTexCoord = aTexCoord;
         }
     """
 
     // Stylized Overcooked-inspired studio shader:
-    // Warm sunlit key, cool themed bounce light, grounded contact AO, glossy clay specular & soft rim highlight
+    // Warm sunlit key, cool themed bounce light, grounded contact AO, textured glTF albedo + recolor grain,
+    // PBR-lite metallic/roughness specular highlight, and soft rim glow.
     const val FRAGMENT_SHADER = """
         precision mediump float;
         uniform vec4 uColor;
+        uniform vec4 uTintColor;
+        uniform float uRecolorMix;
+        uniform float uUseTexture;
+        uniform sampler2D uTexture;
         uniform float uEmissive;
+        uniform vec3 uEmissiveVec;
         uniform vec3 uBounceColor;
         uniform float uSpecStrength;
+        uniform float uMetallic;
         varying vec3 vNormal;
         varying vec3 vWorldPos;
+        varying vec2 vTexCoord;
         void main() {
             vec3 norm = normalize(vNormal);
             vec3 sunDir = normalize(vec3(0.42, 0.85, 0.44));
             vec3 fillDir = normalize(vec3(-0.62, 0.38, -0.45));
 
+            vec4 texSample = texture2D(uTexture, vTexCoord);
+            vec3 rawAlbedo = mix(uColor.rgb, texSample.rgb, uUseTexture);
+            float lum = dot(rawAlbedo, vec3(0.299, 0.587, 0.114));
+            float baseLum = max(dot(uColor.rgb, vec3(0.299, 0.587, 0.114)), 0.16);
+            float grain = mix(1.0, clamp(lum / baseLum, 0.72, 1.24), uUseTexture);
+            vec3 multipliedAlbedo = rawAlbedo * uTintColor.rgb;
+            vec3 recoloredAlbedo = uTintColor.rgb * grain;
+            vec3 albedo = mix(multipliedAlbedo, recoloredAlbedo, uRecolorMix);
+            float alpha = uColor.a * uTintColor.a * mix(1.0, texSample.a, uUseTexture);
+
             float ndl = dot(norm, sunDir);
-            float wrap = ndl * 0.5 + 0.5;
-            float keyLight = smoothstep(0.14, 0.74, wrap) * 0.50 + max(ndl, 0.0) * 0.25;
-            float fillLight = max(dot(norm, fillDir), 0.0) * 0.22;
+            float wrap = ndl * 0.56 + 0.44;
+            float keyLight = smoothstep(0.12, 0.76, wrap) * 0.54 + max(ndl, 0.0) * 0.28;
+            float fillLight = max(dot(norm, fillDir), 0.0) * 0.24;
 
             float hemiMix = norm.y * 0.5 + 0.5;
-            vec3 hemi = mix(uBounceColor * 0.64, vec3(0.86, 0.88, 0.94), hemiMix);
+            vec3 hemi = mix(uBounceColor * 0.66, vec3(0.90, 0.91, 0.96), hemiMix);
 
-            float groundAO = mix(0.86, 1.0, smoothstep(-0.20, 0.42, vWorldPos.y));
+            float groundAO = mix(0.84, 1.0, smoothstep(-0.20, 0.42, vWorldPos.y));
 
             vec3 viewDir = normalize(vec3(7.0, 12.2, 13.5) - vWorldPos);
             vec3 halfDir = normalize(sunDir + viewDir);
             float ndh = max(dot(norm, halfDir), 0.0);
-            float spec = smoothstep(0.74, 0.96, ndh) * uSpecStrength;
-            float rim = pow(1.0 - max(dot(norm, viewDir), 0.0), 2.7) * 0.18;
+            float specCut = mix(0.76, 0.56, uMetallic);
+            float spec = smoothstep(specCut, 0.97, ndh) * (uSpecStrength + uMetallic * 0.34);
+            vec3 specColor = mix(vec3(1.0, 0.97, 0.92), mix(vec3(1.0, 0.95, 0.86), albedo, 0.55), uMetallic);
+            float rim = pow(1.0 - max(dot(norm, viewDir), 0.0), 2.6) * mix(0.18, 0.26, uMetallic);
 
             vec3 warmKey = vec3(1.0, 0.96, 0.88) * keyLight;
-            vec3 coolFill = mix(vec3(0.86, 0.91, 1.0), uBounceColor, 0.45) * fillLight;
+            vec3 coolFill = mix(vec3(0.88, 0.92, 1.0), uBounceColor, 0.45) * fillLight;
 
-            vec3 lit = uColor.rgb * (hemi * 0.76 + warmKey + coolFill + uEmissive) * groundAO
-                     + vec3(1.0, 0.97, 0.92) * spec
-                     + mix(vec3(1.0, 0.96, 0.90), uBounceColor, 0.5) * rim;
-            gl_FragColor = vec4(clamp(lit, 0.0, 1.0), uColor.a);
+            vec3 lit = albedo * (hemi * 0.76 + warmKey + coolFill + uEmissive) * groundAO
+                     + uEmissiveVec
+                     + specColor * spec
+                     + mix(vec3(1.0, 0.96, 0.90), uBounceColor, 0.45) * rim;
+            gl_FragColor = vec4(clamp(lit, 0.0, 1.0), alpha);
         }
     """
 

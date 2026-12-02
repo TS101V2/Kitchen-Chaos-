@@ -1,33 +1,55 @@
 package com.example.engine
 
+import android.content.res.AssetManager
 import android.opengl.GLES20
 import android.opengl.Matrix
 import com.example.model.ChefEntity
 import com.example.model.ChefOutfit
 import com.example.model.ChefSkin
 import com.example.model.HeldItem
+import java.nio.ByteBuffer
 import javax.microedition.khronos.egl.EGLConfig
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.sin
 
+data class GlbPartStyle(
+    val tintR: Float = 1f,
+    val tintG: Float = 1f,
+    val tintB: Float = 1f,
+    val tintA: Float = 1f,
+    val recolorMix: Float = 0f,
+    val emissiveBoost: Float = 0f,
+    val outlineWidth: Float = -1f // < 0 inherits model-level outlineWidth
+)
+
 /**
- * Shared OpenGL ES 2.0 studio shader pipeline, outline pass, and expressive 3D Chef character drawer
- * reused across both the live Kitchen3DRenderer and the Wardrobe ChefPreviewRenderer.
+ * Shared OpenGL ES 2.0 studio shader pipeline, outline pass, textured GLB model renderer,
+ * and expressive 3D Chef character drawer reused across Kitchen3DRenderer and ChefPreviewRenderer.
  */
 class StudioGlContext {
     lateinit var meshes: MeshBundle
         private set
+
+    val glbModels = GlbModelLibrary()
 
     private var program = 0
     private var mvpHandle = 0
     private var modelHandle = 0
     private var posHandle = 0
     private var normHandle = 0
+    private var uvHandle = -1
     private var colorHandle = 0
+    private var tintColorHandle = 0
+    private var recolorMixHandle = 0
+    private var useTextureHandle = 0
+    private var textureHandle = 0
     private var emissiveHandle = 0
+    private var emissiveVecHandle = 0
     private var bounceColorHandle = 0
     private var specStrengthHandle = 0
+    private var metallicHandle = 0
 
     private var outlineProgram = 0
     private var outVpHandle = 0
@@ -37,6 +59,7 @@ class StudioGlContext {
     private var outPosHandle = 0
     private var outNormHandle = 0
 
+    private var fallbackWhiteTex = 0
     private var activeProgram = -1
     private var currentCullMode = -1
 
@@ -45,9 +68,11 @@ class StudioGlContext {
     val vpMatrix = FloatArray(16)
     private val modelMatrix = FloatArray(16)
     private val mvpMatrix = FloatArray(16)
+    private val partModelMatrix = FloatArray(16)
+    private val partMvpMatrix = FloatArray(16)
 
     @Suppress("UNUSED_PARAMETER")
-    fun initGl(config: EGLConfig?) {
+    fun initGl(config: EGLConfig?, assetManager: AssetManager? = null) {
         GLES20.glEnable(GLES20.GL_DEPTH_TEST)
         GLES20.glFrontFace(GLES20.GL_CCW)
         GLES20.glEnable(GLES20.GL_CULL_FACE)
@@ -57,6 +82,8 @@ class StudioGlContext {
         GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
 
         meshes = MeshBundle()
+        fallbackWhiteTex = createWhiteFallbackTexture()
+        glbModels.loadAll(assetManager)
 
         val vShader = compileShader(GLES20.GL_VERTEX_SHADER, Kitchen3DPrimitives.VERTEX_SHADER)
         val fShader = compileShader(GLES20.GL_FRAGMENT_SHADER, Kitchen3DPrimitives.FRAGMENT_SHADER)
@@ -69,10 +96,17 @@ class StudioGlContext {
         modelHandle = GLES20.glGetUniformLocation(program, "uModelMatrix")
         posHandle = GLES20.glGetAttribLocation(program, "aPosition")
         normHandle = GLES20.glGetAttribLocation(program, "aNormal")
+        uvHandle = GLES20.glGetAttribLocation(program, "aTexCoord")
         colorHandle = GLES20.glGetUniformLocation(program, "uColor")
+        tintColorHandle = GLES20.glGetUniformLocation(program, "uTintColor")
+        recolorMixHandle = GLES20.glGetUniformLocation(program, "uRecolorMix")
+        useTextureHandle = GLES20.glGetUniformLocation(program, "uUseTexture")
+        textureHandle = GLES20.glGetUniformLocation(program, "uTexture")
         emissiveHandle = GLES20.glGetUniformLocation(program, "uEmissive")
+        emissiveVecHandle = GLES20.glGetUniformLocation(program, "uEmissiveVec")
         bounceColorHandle = GLES20.glGetUniformLocation(program, "uBounceColor")
         specStrengthHandle = GLES20.glGetUniformLocation(program, "uSpecStrength")
+        metallicHandle = GLES20.glGetUniformLocation(program, "uMetallic")
 
         val ovShader = compileShader(GLES20.GL_VERTEX_SHADER, Kitchen3DPrimitives.OUTLINE_VERTEX_SHADER)
         val ofShader = compileShader(GLES20.GL_FRAGMENT_SHADER, Kitchen3DPrimitives.OUTLINE_FRAGMENT_SHADER)
@@ -89,6 +123,24 @@ class StudioGlContext {
         outNormHandle = GLES20.glGetAttribLocation(outlineProgram, "aNormal")
 
         activeProgram = -1
+    }
+
+    private fun createWhiteFallbackTexture(): Int {
+        val ids = IntArray(1)
+        GLES20.glGenTextures(1, ids, 0)
+        val id = ids[0]
+        if (id != 0) {
+            val px = ByteBuffer.allocateDirect(4).apply {
+                put(0xFF.toByte()); put(0xFF.toByte()); put(0xFF.toByte()); put(0xFF.toByte())
+                position(0)
+            }
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, id)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
+            GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, 1, 1, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, px)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+        }
+        return id
     }
 
     fun setPerspective(width: Int, height: Int, fov: Float, near: Float = 0.5f, far: Float = 70f) {
@@ -132,6 +184,21 @@ class StudioGlContext {
         GLES20.glUniform3f(bounceColorHandle, r, g, b)
     }
 
+    private fun bindUntexturedDefaults() {
+        if (uvHandle >= 0) {
+            GLES20.glDisableVertexAttribArray(uvHandle)
+            GLES20.glVertexAttrib2f(uvHandle, 0.5f, 0.5f)
+        }
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, fallbackWhiteTex)
+        GLES20.glUniform1i(textureHandle, 0)
+        GLES20.glUniform1f(useTextureHandle, 0f)
+        GLES20.glUniform4f(tintColorHandle, 1f, 1f, 1f, 1f)
+        GLES20.glUniform1f(recolorMixHandle, 0f)
+        GLES20.glUniform3f(emissiveVecHandle, 0f, 0f, 0f)
+        GLES20.glUniform1f(metallicHandle, 0f)
+    }
+
     fun drawOutlinedMesh(
         mesh: Mesh3D,
         tx: Float, ty: Float, tz: Float,
@@ -158,6 +225,7 @@ class StudioGlContext {
         }
 
         useMainProgram(GLES20.GL_BACK)
+        bindUntexturedDefaults()
         GLES20.glUniformMatrix4fv(mvpHandle, 1, false, mvpMatrix, 0)
         GLES20.glUniformMatrix4fv(modelHandle, 1, false, modelMatrix, 0)
         GLES20.glUniform4f(colorHandle, r, g, b, a)
@@ -176,6 +244,7 @@ class StudioGlContext {
         specStrength: Float = 0.22f
     ) {
         useMainProgram(GLES20.GL_BACK)
+        bindUntexturedDefaults()
         Matrix.setIdentityM(modelMatrix, 0)
         Matrix.translateM(modelMatrix, 0, tx, ty, tz)
         if (rotYDeg != 0f) Matrix.rotateM(modelMatrix, 0, rotYDeg, 0f, 1f, 0f)
@@ -188,6 +257,80 @@ class StudioGlContext {
         GLES20.glUniform1f(emissiveHandle, emissive)
         GLES20.glUniform1f(specStrengthHandle, specStrength)
         mesh.draw(posHandle, normHandle)
+    }
+
+    fun drawGlbModel(
+        model: GlbGpuModel,
+        tx: Float, ty: Float, tz: Float,
+        sx: Float = 1f, sy: Float = 1f, sz: Float = 1f,
+        rotYDeg: Float = 0f,
+        rotXDeg: Float = 0f,
+        emissiveBoost: Float = 0.05f,
+        outlineWidth: Float = 0f,
+        partFilter: ((GlbGpuPart) -> Boolean)? = null,
+        partTransformModifier: ((GlbGpuPart, FloatArray) -> Unit)? = null,
+        materialOverride: ((GlbGpuPart, GlbGpuMaterial) -> GlbPartStyle?)? = null
+    ) {
+        Matrix.setIdentityM(modelMatrix, 0)
+        Matrix.translateM(modelMatrix, 0, tx, ty, tz)
+        if (rotYDeg != 0f) Matrix.rotateM(modelMatrix, 0, rotYDeg, 0f, 1f, 0f)
+        if (rotXDeg != 0f) Matrix.rotateM(modelMatrix, 0, rotXDeg, 1f, 0f, 0f)
+        Matrix.scaleM(modelMatrix, 0, sx, sy, sz)
+
+        for (part in model.parts) {
+            if (partFilter != null && !partFilter(part)) continue
+            val mat = model.materials[part.materialIndex.coerceIn(0, model.materials.lastIndex)]
+            val style = materialOverride?.invoke(part, mat)
+
+            System.arraycopy(modelMatrix, 0, partModelMatrix, 0, 16)
+            partTransformModifier?.invoke(part, partModelMatrix)
+            Matrix.multiplyMM(partMvpMatrix, 0, vpMatrix, 0, partModelMatrix, 0)
+
+            val tintA = (style?.tintA ?: 1f) * mat.baseColor[3]
+            val partOutline = style?.outlineWidth?.takeIf { it >= 0f } ?: outlineWidth
+            if (tintA >= 0.95f && partOutline > 0f) {
+                useOutlineProgram()
+                GLES20.glUniformMatrix4fv(outVpHandle, 1, false, vpMatrix, 0)
+                GLES20.glUniformMatrix4fv(outModelHandle, 1, false, partModelMatrix, 0)
+                GLES20.glUniform1f(outWidthHandle, partOutline)
+                GLES20.glUniform4f(outColorHandle, 0.16f, 0.09f, 0.07f, 1f)
+                part.draw(outPosHandle, outNormHandle, -1)
+            }
+
+            useMainProgram(GLES20.GL_BACK)
+            GLES20.glUniformMatrix4fv(mvpHandle, 1, false, partMvpMatrix, 0)
+            GLES20.glUniformMatrix4fv(modelHandle, 1, false, partModelMatrix, 0)
+            GLES20.glUniform4f(
+                colorHandle,
+                mat.baseColor[0],
+                mat.baseColor[1],
+                mat.baseColor[2],
+                mat.baseColor[3]
+            )
+            GLES20.glUniform4f(
+                tintColorHandle,
+                style?.tintR ?: 1f,
+                style?.tintG ?: 1f,
+                style?.tintB ?: 1f,
+                style?.tintA ?: 1f
+            )
+            GLES20.glUniform1f(recolorMixHandle, style?.recolorMix ?: 0f)
+
+            val hasTex = mat.textureId != 0
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, if (hasTex) mat.textureId else fallbackWhiteTex)
+            GLES20.glUniform1i(textureHandle, 0)
+            GLES20.glUniform1f(useTextureHandle, if (hasTex) 1f else 0f)
+
+            val totalEmissive = emissiveBoost + (style?.emissiveBoost ?: 0f)
+            GLES20.glUniform1f(emissiveHandle, totalEmissive)
+            GLES20.glUniform3f(emissiveVecHandle, mat.emissive[0], mat.emissive[1], mat.emissive[2])
+            val spec = ((1.0f - mat.roughness) * 0.56f).coerceIn(0.08f, 0.65f)
+            GLES20.glUniform1f(specStrengthHandle, spec)
+            GLES20.glUniform1f(metallicHandle, mat.metallic)
+
+            part.draw(posHandle, normHandle, uvHandle)
+        }
     }
 
     fun drawChefBody(
@@ -223,12 +366,11 @@ class StudioGlContext {
         val squashY = if (dashing) 0.92f else 1.0f
         val stretchXZ = if (dashing) 1.08f else 1.0f
         val fwdX = sin(yawRad)
-        val fwdZ = kotlin.math.cos(yawRad)
-        val sideX = kotlin.math.cos(yawRad)
+        val fwdZ = cos(yawRad)
+        val sideX = cos(yawRad)
         val sideZ = -sin(yawRad)
 
         if (drawGroundRing) {
-            // Soft directional contact shadow + active halo ring
             drawMesh(meshes.cylinder, cx + 0.04f, baseY + 0.018f, cz + 0.05f, 0.80f, 0.02f, 0.80f, 0f, 0.06f, 0.05f, 0.05f, 0.34f, 0f, 0f)
             val ringR = if (isActive) 1.0f else ar
             val ringG = if (isActive) 0.86f else ag
@@ -241,19 +383,104 @@ class StudioGlContext {
             drawMesh(meshes.cone, cx + fwdX * 0.49f, baseY + 0.05f, cz + fwdZ * 0.49f, 0.16f, 0.06f, 0.19f, yawDeg, ringR, ringG, ringB, 0.96f, 0.62f)
         }
 
-        // Sculpted chibi boots
+        val glbChef = glbModels.chefPlayable
+        if (glbChef != null) {
+            val headX = cx + fwdX * (if (dashing) 0.10f else 0f)
+            val headZ = cz + fwdZ * (if (dashing) 0.10f else 0f)
+            val blinkPhase = (animTime * 0.8f + colorIndex * 1.37f) % 4.4f
+            val isBlinking = !dashing && blinkPhase > 4.24f
+            val chopSwing = if (chopping) sin(animTime * 22f) * 28f else 0f
+            val walkWobble = sin(walkCycle) * 4.5f
+            val armRaiseDeg = when {
+                hasHeldItem -> -52f
+                chopping -> -36f + chopSwing
+                else -> sin(walkCycle) * 14f
+            }
+
+            drawGlbModel(
+                model = glbChef,
+                tx = cx,
+                ty = baseY + bob,
+                tz = cz,
+                sx = 1.08f * stretchXZ,
+                sy = 1.08f * squashY,
+                sz = 1.08f * stretchXZ,
+                rotYDeg = yawDeg,
+                rotXDeg = if (dashing) 8f else 0f,
+                emissiveBoost = 0.07f,
+                outlineWidth = 0.011f,
+                partFilter = { part ->
+                    when (part.name) {
+                        "ChefToque" -> skin == ChefSkin.CLASSIC_TOQUE
+                        "ChefEyeGlint" -> !isBlinking
+                        else -> true
+                    }
+                },
+                partTransformModifier = { part, mat ->
+                    when (part.name) {
+                        "ChefArms", "ChefHands" -> {
+                            Matrix.translateM(mat, 0, 0f, 0.50f, 0f)
+                            Matrix.rotateM(mat, 0, armRaiseDeg, 1f, 0f, 0f)
+                            Matrix.translateM(mat, 0, 0f, -0.50f, 0f)
+                        }
+                        "ChefEyes" -> if (isBlinking) {
+                            Matrix.translateM(mat, 0, 0f, 0.825f, 0f)
+                            Matrix.scaleM(mat, 0, 1f, 0.16f, 1f)
+                            Matrix.translateM(mat, 0, 0f, -0.825f, 0f)
+                        }
+                        else -> if (walkWobble != 0f && part.name != "ChefHairAndBoots") {
+                            Matrix.rotateM(mat, 0, walkWobble, 0f, 0f, 1f)
+                        }
+                    }
+                },
+                materialOverride = { part, _ ->
+                    when (part.name) {
+                        "ChefApronScarf" -> GlbPartStyle(
+                            tintR = ar,
+                            tintG = ag,
+                            tintB = ab,
+                            recolorMix = 0.92f
+                        )
+                        "ChefCoat", "ChefArms" -> if (outfit != ChefOutfit.CLASSIC_APRON) {
+                            GlbPartStyle(
+                                tintR = (0.76f + ar * 0.24f),
+                                tintG = (0.76f + ag * 0.24f),
+                                tintB = (0.76f + ab * 0.24f),
+                                recolorMix = 0.30f
+                            )
+                        } else null
+                        "ChefEyes", "ChefEyeGlint" -> GlbPartStyle(outlineWidth = 0f)
+                        else -> null
+                    }
+                }
+            )
+
+            val chopMotion = if (chopping) abs(sin(animTime * 22f)) * 0.22f else 0f
+            if (chopping && !hasHeldItem) {
+                drawMesh(meshes.bevelBox, cx + fwdX * 0.42f - sideX * 0.25f, baseY + 0.54f + bob + chopMotion, cz + fwdZ * 0.42f - sideZ * 0.25f, 0.06f, 0.10f, 0.28f, yawDeg, 0.92f, 0.95f, 0.99f, 1f, 0.12f, 0.45f)
+            }
+
+            if (skin != ChefSkin.CLASSIC_TOQUE) {
+                drawChefHat3D(skin, headX, baseY + 1.12f * squashY + bob, headZ, yawDeg, fwdX, fwdZ, sideX, sideZ, animTime)
+            }
+
+            if (heldItem != null && drawHeldItemFn != null) {
+                drawHeldItemFn(heldItem, cx + fwdX * 0.54f, baseY + 0.52f + bob, cz + fwdZ * 0.54f, yawDeg)
+            }
+            return
+        }
+
+        // Procedural primitive fallback when GLB assets are unavailable (e.g. headless unit tests)
         val stride = sin(walkCycle) * 0.15f
         drawOutlinedMesh(meshes.capsule, cx + sideX * 0.13f + fwdX * stride, baseY + 0.09f, cz + sideZ * 0.13f + fwdZ * stride, 0.24f, 0.22f, 0.26f, yawDeg + 90f, 0.30f, 0.20f, 0.18f, 1f, 0.05f, 0.010f)
         drawOutlinedMesh(meshes.capsule, cx - sideX * 0.13f - fwdX * stride, baseY + 0.09f, cz - sideZ * 0.13f - fwdZ * stride, 0.24f, 0.22f, 0.26f, yawDeg + 90f, 0.30f, 0.20f, 0.18f, 1f, 0.05f, 0.010f)
 
-        // Plump Rounded Torso + Crisp Apron + Golden Sash Buckle
         val leanFwd = if (dashing) 0.09f else 0f
         drawOutlinedMesh(meshes.sphere, cx + fwdX * leanFwd, baseY + 0.42f + bob, cz + fwdZ * leanFwd, 0.56f * stretchXZ, 0.48f * squashY, 0.52f * stretchXZ, yawDeg, ar, ag, ab, 1f, 0.10f, 0.013f)
         drawOutlinedMesh(meshes.bevelBox, cx + fwdX * (0.09f + leanFwd), baseY + 0.44f + bob, cz + fwdZ * (0.09f + leanFwd), 0.36f, 0.34f * squashY, 0.42f, yawDeg, 0.99f, 0.98f, 0.96f, 1f, 0.08f, 0.009f)
         drawMesh(meshes.cylinder, cx + fwdX * leanFwd, baseY + 0.36f + bob, cz + fwdZ * leanFwd, 0.52f * stretchXZ, 0.07f, 0.48f * stretchXZ, yawDeg, ar * 0.78f, ag * 0.78f, ab * 0.78f, 1f, 0.06f)
         drawMesh(meshes.bevelBox, cx + fwdX * (0.26f + leanFwd), baseY + 0.36f + bob, cz + fwdZ * (0.26f + leanFwd), 0.11f, 0.09f, 0.05f, yawDeg, 1.0f, 0.84f, 0.24f, 1f, 0.26f, 0.35f)
 
-        // Expressive Head with periodic blink, catchlights & rosy cheeks
         val headX = cx + fwdX * (leanFwd * 1.4f)
         val headZ = cz + fwdZ * (leanFwd * 1.4f)
         val headY = baseY + 0.90f + bob
@@ -272,11 +499,9 @@ class StudioGlContext {
             drawMesh(meshes.sphere, headX + fwdX * 0.255f + sideX * 0.105f, headY + 0.055f, headZ + fwdZ * 0.255f + sideZ * 0.105f, 0.026f, 0.026f, 0.026f, 0f, 1.0f, 1.0f, 1.0f, 1f, 0.58f)
             drawMesh(meshes.sphere, headX + fwdX * 0.255f - sideX * 0.085f, headY + 0.055f, headZ + fwdZ * 0.255f - sideZ * 0.085f, 0.026f, 0.026f, 0.026f, 0f, 1.0f, 1.0f, 1.0f, 1f, 0.58f)
         }
-        // Rosy cheeks
         drawMesh(meshes.sphere, headX + fwdX * 0.205f + sideX * 0.155f, headY - 0.04f, headZ + fwdZ * 0.205f + sideZ * 0.155f, 0.085f, 0.052f, 0.052f, 0f, 1.0f, 0.54f, 0.60f, 0.92f, 0.16f)
         drawMesh(meshes.sphere, headX + fwdX * 0.205f - sideX * 0.155f, headY - 0.04f, headZ + fwdZ * 0.205f - sideZ * 0.155f, 0.085f, 0.052f, 0.052f, 0f, 1.0f, 0.54f, 0.60f, 0.92f, 0.16f)
 
-        // Expressive Chef Hands + Chopping Knife Pump
         val armSwing = sin(walkCycle) * 0.14f
         val chopMotion = if (chopping) abs(sin(animTime * 22f)) * 0.22f else 0f
         val handFwdL = if (hasHeldItem) 0.30f else 0.14f + armSwing
@@ -285,11 +510,9 @@ class StudioGlContext {
         drawOutlinedMesh(meshes.sphere, cx + fwdX * handFwdR - sideX * 0.28f, baseY + 0.55f + bob + chopMotion, cz + fwdZ * handFwdR - sideZ * 0.28f, 0.16f, 0.16f, 0.16f, 0f, 1.0f, 0.86f, 0.72f, 1f, 0.08f, 0.010f)
 
         if (chopping && !hasHeldItem) {
-            // Chef chopping cleaver in right hand during chop action
             drawMesh(meshes.bevelBox, cx + fwdX * 0.42f - sideX * 0.25f, baseY + 0.56f + bob + chopMotion, cz + fwdZ * 0.42f - sideZ * 0.25f, 0.06f, 0.10f, 0.28f, yawDeg, 0.92f, 0.95f, 0.99f, 1f, 0.12f, 0.45f)
         }
 
-        // Sculpted 3D Hat
         drawChefHat3D(skin, headX, headY + 0.25f, headZ, yawDeg, fwdX, fwdZ, sideX, sideZ, animTime)
 
         if (heldItem != null && drawHeldItemFn != null) {
