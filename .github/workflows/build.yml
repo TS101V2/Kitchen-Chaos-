@@ -5,8 +5,6 @@ name: Build Android APK
 #  - Once you add the signing secrets (KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD),
 #    it also builds a signed release APK.
 #  - Pushing a tag like v1.0.0 publishes the APKs as a GitHub Release.
-#  - The debug keystore now comes from the DEBUG_KEYSTORE_BASE64 secret so its
-#    SHA-1 fingerprint is stable — required for Google Sign-In to work.
 
 on:
   push:
@@ -31,8 +29,6 @@ jobs:
       AI_KEY_SET: ${{ secrets.GEMINI_API_KEY != '' }}
       # Becomes "true" once you add the GOOGLE_SERVICES_JSON_BASE64 repository secret
       GOOGLE_SERVICES_SET: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 != '' }}
-      # Becomes "true" once the DEBUG_KEYSTORE_BASE64 repository secret is configured
-      DEBUG_KEYSTORE_SET: ${{ secrets.DEBUG_KEYSTORE_BASE64 != '' }}
     steps:
       - name: Check out code
         uses: actions/checkout@v4
@@ -53,21 +49,9 @@ jobs:
           gradle-version: '9.3.1'
 
       # app/build.gradle.kts expects ${rootDir}/debug.keystore with the standard
-      # Android debug credentials. Use a fixed keystore from secrets so the SHA-1
-      # fingerprint stays the same across builds — Firebase requires the exact
-      # SHA-1 to be registered in the console for Google Sign-In to work.
-      - name: Decode debug keystore
-        if: ${{ env.DEBUG_KEYSTORE_SET == 'true' }}
-        env:
-          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
-        run: echo "$DEBUG_KEYSTORE_BASE64" | base64 --decode > debug.keystore
-
-      # Fallback for contributors without the secret: generate a throwaway keystore.
-      # Builds will succeed but Google Sign-In will NOT work in those APKs.
-      - name: Generate fallback debug keystore
-        if: ${{ env.DEBUG_KEYSTORE_SET != 'true' }}
+      # Android debug credentials, but the file is not committed. Generate it on the fly.
+      - name: Generate debug keystore
         run: |
-          echo "::warning::DEBUG_KEYSTORE_BASE64 secret not set - Google Sign-In will fail (SHA-1 not registered in Firebase)."
           keytool -genkeypair -v \
             -keystore debug.keystore \
             -alias androiddebugkey \
@@ -115,6 +99,16 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: printf 'GEMINI_API_KEY=%s\n' "$GEMINI_API_KEY" > .env
 
+      - name: Resolve app version from GitHub ref
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER_NAME="${GITHUB_REF_NAME#v}"
+          else
+            VER_NAME="1.0.${{ github.run_number }}"
+          fi
+          echo "APP_VERSION_CODE=${{ github.run_number }}" >> "$GITHUB_ENV"
+          echo "APP_VERSION_NAME=${VER_NAME}" >> "$GITHUB_ENV"
+
       - name: Run unit & Robolectric tests
         run: gradle :app:testDebugUnitTest
 
@@ -122,7 +116,7 @@ jobs:
         run: gradle :app:lintDebug
 
       - name: Build debug APK
-        run: gradle assembleDebug
+        run: gradle assembleDebug -PVERSION_CODE="${APP_VERSION_CODE}" -PVERSION_NAME="${APP_VERSION_NAME}"
 
       # Signed release build: requires 3 repository secrets:
       #   KEYSTORE_BASE64  (base64 of your my-upload-key.jks)
@@ -141,7 +135,7 @@ jobs:
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: gradle assembleRelease
+        run: gradle assembleRelease -PVERSION_CODE="${APP_VERSION_CODE}" -PVERSION_NAME="${APP_VERSION_NAME}"
 
       - name: Upload debug APK artifact
         uses: actions/upload-artifact@v4
@@ -176,7 +170,7 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
-  # Optional: pushing a tag like v1.0.0 creates a GitHub Release and attaches the APKs
+  # Pushing a tag like v1.1.0 creates a GitHub Release with APKs and updates Firebase /appConfig/release (if configured)
   release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
@@ -184,7 +178,12 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      FIREBASE_SYNC_SET: ${{ secrets.FIREBASE_SERVICE_ACCOUNT != '' }}
     steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
       - name: Download built APKs
         uses: actions/download-artifact@v4
         with:
@@ -192,7 +191,99 @@ jobs:
           path: apks
 
       - name: Create GitHub Release with APKs
+        id: gh_release
         uses: softprops/action-gh-release@v2
         with:
           files: apks/*.apk
+          body: |
+            <!-- versionCode:${{ github.run_number }} -->
+            **Kitchen Chaos** release `${{ github.ref_name }}` (build `${{ github.run_number }}`).
           generate_release_notes: true
+
+      # Optional: Add FIREBASE_SERVICE_ACCOUNT secret (Firebase Admin JSON) to sync /appConfig/release automatically on tag push
+      - name: Sync release metadata to Firebase Firestore
+        if: ${{ env.FIREBASE_SYNC_SET == 'true' }}
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          VERSION_CODE: ${{ github.run_number }}
+          GITHUB_REPO_FULL: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, time, urllib.request
+          sa_raw = os.environ["FIREBASE_SERVICE_ACCOUNT"].strip()
+          sa = json.loads(sa_raw) if sa_raw.startswith("{") else json.loads(base64.b64decode(sa_raw).decode())
+          project_id = sa["project_id"]
+          tag = os.environ["RELEASE_TAG"]
+          ver_name = tag.lstrip("vV") or "1.0"
+          ver_code = int(os.environ["VERSION_CODE"])
+          owner, repo = os.environ["GITHUB_REPO_FULL"].split("/", 1)
+          # Use GitHub API to pick uploaded APK asset URL if present
+          download_url = f"https://github.com/{owner}/{repo}/releases/tag/{tag}"
+          try:
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{owner}/{repo}/releases/tags/{tag}",
+                  headers={"Accept": "application/vnd.github+json", "User-Agent": "KitchenChaos-CI"}
+              )
+              with urllib.request.urlopen(req, timeout=10) as resp:
+                  rel = json.loads(resp.read().decode())
+                  for asset in rel.get("assets", []):
+                      if asset.get("name", "").lower().endswith(".apk"):
+                          download_url = asset.get("browser_download_url", download_url)
+                          if "release" in asset.get("name", "").lower():
+                              break
+          except Exception as exc:
+              print(f"Skipping APK URL lookup: {exc}")
+
+          # Mint OAuth2 access token using openssl-signed JWT from service account private_key
+          import subprocess, tempfile
+          now = int(time.time())
+          header = base64.urlsafe_b64encode(json.dumps({"alg": "RS256", "typ": "JWT"}).encode()).rstrip(b"=").decode()
+          claims = base64.urlsafe_b64encode(json.dumps({
+              "iss": sa["client_email"],
+              "scope": "https://www.googleapis.com/auth/datastore",
+              "aud": "https://oauth2.googleapis.com/token",
+              "iat": now,
+              "exp": now + 3600
+          }).encode()).rstrip(b"=").decode()
+          signing_input = f"{header}.{claims}".encode()
+          with tempfile.NamedTemporaryFile("w", delete=False) as kf:
+              kf.write(sa["private_key"])
+              key_path = kf.name
+          sig = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", key_path], input=signing_input)
+          os.unlink(key_path)
+          jwt_token = f"{header}.{claims}." + base64.urlsafe_b64encode(sig).rstrip(b"=").decode()
+          token_req = urllib.request.Request(
+              "https://oauth2.googleapis.com/token",
+              data=f"grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer&assertion={jwt_token}".encode(),
+              headers={"Content-Type": "application/x-www-form-urlencoded"}
+          )
+          with urllib.request.urlopen(token_req, timeout=15) as resp:
+              access_token = json.loads(resp.read().decode())["access_token"]
+
+          db_id = "ai-studio-android-kitchenc-ffdb718e-5434-429b-beb7-f696649219a5"
+          doc_url = f"https://firestore.googleapis.com/v1/projects/{project_id}/databases/{db_id}/documents/appConfig/release"
+          payload = {
+              "fields": {
+                  "latestVersionCode": {"integerValue": str(ver_code)},
+                  "latestVersionName": {"stringValue": ver_name[:32]},
+                  "minSupportedVersionCode": {"integerValue": "1"},
+                  "releaseTag": {"stringValue": tag[:40]},
+                  "githubOwner": {"stringValue": owner[:60]},
+                  "githubRepo": {"stringValue": repo[:80]},
+                  "downloadUrl": {"stringValue": download_url[:400]},
+                  "releaseNotes": {"stringValue": f"Kitchen Chaos {tag} (build {ver_code}) from {owner}/{repo}."},
+                  "forceUpdate": {"booleanValue": False},
+                  "publishedByUid": {"stringValue": "github-actions"},
+                  "updatedAt": {"timestampValue": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+              }
+          }
+          patch_req = urllib.request.Request(
+              doc_url,
+              data=json.dumps(payload).encode(),
+              method="PATCH",
+              headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"}
+          )
+          with urllib.request.urlopen(patch_req, timeout=15) as resp:
+              print("Synced Firebase release feed:", resp.status)
+          PY
